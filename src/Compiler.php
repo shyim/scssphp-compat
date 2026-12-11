@@ -4427,16 +4427,25 @@ EOL;
                         }
                     }
 
-                    $ltype = $left instanceof Number ? Type::T_NUMBER : $left[0];
-                    $rtype = $right instanceof Number ? Type::T_NUMBER : $right[0];
+                    $out = null;
+                    $isColorOp = false;
 
-                    if ($ltype === Type::T_COLOR && $rtype === Type::T_COLOR) {
-                        $out = $this->opColorColor($op, $left, $right);
-                    } elseif ($ltype === Type::T_COLOR && $rtype === Type::T_NUMBER) {
-                        $out = $this->opColorNumber($op, $left, $right);
-                    } elseif ($ltype === Type::T_NUMBER && $rtype === Type::T_COLOR) {
+                    if (\is_array($left)) {
+                        if ($left[0] === Type::T_COLOR) {
+                            if ($right instanceof Number) {
+                                $out = $this->opColorNumber($op, $left, $right);
+                                $isColorOp = true;
+                            } elseif (\is_array($right) && $right[0] === Type::T_COLOR) {
+                                $out = $this->opColorColor($op, $left, $right);
+                                $isColorOp = true;
+                            }
+                        }
+                    } elseif ($left instanceof Number && \is_array($right) && $right[0] === Type::T_COLOR) {
                         $out = $this->opNumberColor($op, $left, $right);
-                    } else {
+                        $isColorOp = true;
+                    }
+
+                    if (!$isColorOp) {
                         switch ($op) {
                             case '+':
                                 $out = $this->opAdd($left, $right);
@@ -4459,8 +4468,6 @@ EOL;
                                     $out = $this->opAnd($left, $right, $value[4] || $inExp);
                                 } elseif ($lowerOp === 'or') {
                                     $out = $this->opOr($left, $right, $value[4] || $inExp);
-                                } else {
-                                    $out = null;
                                 }
                         }
                     }
@@ -5519,15 +5526,15 @@ EOL;
     /**
      * Add strings
      *
-     * @param array $left
-     * @param array $right
+     * @param array|Number $left
+     * @param array|Number $right
      *
      * @return array|null
      */
     protected function opAdd($left, $right)
     {
         if ($strLeft = $this->coerceString($left)) {
-            if ($right[0] === Type::T_STRING) {
+            if (!($right instanceof Number) && $right[0] === Type::T_STRING) {
                 $right[1] = '';
             }
 
@@ -5537,7 +5544,7 @@ EOL;
         }
 
         if ($strRight = $this->coerceString($right)) {
-            if ($left[0] === Type::T_STRING) {
+            if (!($left instanceof Number) && $left[0] === Type::T_STRING) {
                 $left[1] = '';
             }
 

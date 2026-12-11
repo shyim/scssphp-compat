@@ -163,6 +163,12 @@ parameters:
 			path: src/Compiler.php
 
 		-
+			rawMessage: 'Call to function assert() with true will always evaluate to true.'
+			identifier: function.alreadyNarrowedType
+			count: 1
+			path: src/Compiler.php
+
+		-
 			rawMessage: 'Method ScssPhp\ScssPhp\Compiler::HWBtoRGB() return type has no value type specified in iterable type array.'
 			identifier: missingType.iterableValue
 			count: 1
@@ -669,7 +675,7 @@ parameters:
 		-
 			rawMessage: 'Method ScssPhp\ScssPhp\Compiler::evaluateArguments() return type has no value type specified in iterable type array.'
 			identifier: missingType.iterableValue
-			count: 2
+			count: 1
 			path: src/Compiler.php
 
 		-
@@ -1221,7 +1227,7 @@ parameters:
 		-
 			rawMessage: 'Method ScssPhp\ScssPhp\Compiler::modifyMap() has parameter $modify with no value type specified in iterable type array.'
 			identifier: missingType.iterableValue
-			count: 2
+			count: 1
 			path: src/Compiler.php
 
 		-
@@ -1239,7 +1245,7 @@ parameters:
 		-
 			rawMessage: 'Method ScssPhp\ScssPhp\Compiler::modifyNestedMap() has parameter $modify with no value type specified in iterable type array.'
 			identifier: missingType.iterableValue
-			count: 2
+			count: 1
 			path: src/Compiler.php
 
 		-
@@ -1651,12 +1657,6 @@ parameters:
 			path: src/Compiler.php
 
 		-
-			rawMessage: 'Offset 2 does not exist on array{}.'
-			identifier: offsetAccess.notFound
-			count: 1
-			path: src/Compiler.php
-
-		-
 			rawMessage: 'Offset int|null might not exist on array<int, string|null>.'
 			identifier: offsetAccess.notFound
 			count: 8
@@ -1681,7 +1681,7 @@ parameters:
 			path: src/Compiler.php
 
 		-
-			rawMessage: 'Parameter #1 $functionName of method ScssPhp\ScssPhp\Compiler::sortNativeFunctionArgs() expects string, object|string|null given.'
+			rawMessage: 'Parameter #1 $functionName of method ScssPhp\ScssPhp\Compiler::sortNativeFunctionArgs() expects string, null given.'
 			identifier: argument.type
 			count: 1
 			path: src/Compiler.php
@@ -1714,12 +1714,6 @@ parameters:
 			rawMessage: 'Parameter #1 $rawPath of method ScssPhp\ScssPhp\Compiler::compileImport() expects array, array|ScssPhp\ScssPhp\Node\Number given.'
 			identifier: argument.type
 			count: 2
-			path: src/Compiler.php
-
-		-
-			rawMessage: 'Parameter #1 $search of function str_replace expects array<string>|string, list<int|string> given.'
-			identifier: argument.type
-			count: 1
 			path: src/Compiler.php
 
 		-
@@ -1768,6 +1762,18 @@ parameters:
 			rawMessage: 'Parameter #3 $b of static method ScssPhp\ScssPhp\Colors::RGBaToColorName() expects int, float|int|string given.'
 			identifier: argument.type
 			count: 1
+			path: src/Compiler.php
+
+		-
+			rawMessage: Possibly invalid array key type int|null.
+			identifier: offsetAccess.invalidOffset
+			count: 14
+			path: src/Compiler.php
+
+		-
+			rawMessage: Possibly invalid array key type string|null.
+			identifier: offsetAccess.invalidOffset
+			count: 4
 			path: src/Compiler.php
 
 		-
@@ -1897,6 +1903,36 @@ parameters:
 			path: src/Compiler.php
 
 		-
+			rawMessage: 'Strict comparison using !== between mixed and null will always evaluate to true.'
+			identifier: notIdentical.alwaysTrue
+			count: 1
+			path: src/Compiler.php
+
+		-
+			rawMessage: Value assigned to variable $msg is never read before being overwritten.
+			identifier: assign.overwritten
+			count: 1
+			path: src/Compiler.php
+
+		-
+			rawMessage: Variable $bracketed is assigned value true but it already has that value.
+			identifier: assign.redundant
+			count: 1
+			path: src/Compiler.php
+
+		-
+			rawMessage: Variable $originalName is never read.
+			identifier: variable.unused
+			count: 1
+			path: src/Compiler.php
+
+		-
+			rawMessage: Variable $value is never read.
+			identifier: variable.unused
+			count: 1
+			path: src/Compiler.php
+
+		-
 			rawMessage: Property ScssPhp\ScssPhp\Compiler\Environment::$selectors type has no value type specified in iterable type array.
 			identifier: missingType.iterableValue
 			count: 1
@@ -1915,14 +1951,44 @@ parameters:
 			path: src/Compiler/Environment.php
 
 		-
+			rawMessage: Foreach key variable $k is never read.
+			identifier: foreach.unusedKey
+			count: 1
+			path: src/Formatter.php
+
+		-
+			rawMessage: Foreach key variable $i is never read.
+			identifier: foreach.unusedKey
+			count: 1
+			path: src/Formatter/Debug.php
+
+		-
+			rawMessage: 'Parameter #1 $array of function array_pop expects array, array|null given.'
+			identifier: argument.type
+			count: 4
+			path: src/Formatter/Nested.php
+
+		-
+			rawMessage: 'Parameter #1 $array of function end expects array|object, array|null given.'
+			identifier: argument.type
+			count: 3
+			path: src/Formatter/Nested.php
+
+		-
 			rawMessage: Property ScssPhp\ScssPhp\Formatter\OutputBlock::$selectors type has no value type specified in iterable type array.
 			identifier: missingType.iterableValue
 			count: 1
 			path: src/Formatter/OutputBlock.php
 
 		-
-			rawMessage: 'Call to function is_array() with array will always evaluate to true.'
-			identifier: function.alreadyNarrowedType
+			rawMessage: Cannot unset property ScssPhp\ScssPhp\Block::$parent because it might have hooks in a subclass.
+			identifier: unset.possiblyHookedProperty
+			count: 1
+			path: src/Parser.php
+
+		-
+			rawMessage: Cannot unset property ScssPhp\ScssPhp\Block\ContentBlock::$child because it might have hooks in a subclass.
+			identifier: unset.possiblyHookedProperty
 			count: 1
 			path: src/Parser.php
 
@@ -2065,6 +2131,18 @@ parameters:
 			path: src/Parser.php
 
 		-
+			rawMessage: 'Parameter #1 $out of method ScssPhp\ScssPhp\Parser::progid() expects array, array|ScssPhp\ScssPhp\Node\Number given.'
+			identifier: argument.type
+			count: 1
+			path: src/Parser.php
+
+		-
+			rawMessage: 'Parameter #1 $out of method ScssPhp\ScssPhp\Parser::string() expects array, array|ScssPhp\ScssPhp\Node\Number given.'
+			identifier: argument.type
+			count: 1
+			path: src/Parser.php
+
+		-
 			rawMessage: 'Parameter &$out @param-out type of method ScssPhp\ScssPhp\Parser::enclosedExpression() expects array|ScssPhp\ScssPhp\Node\Number, array|hasOffsetValue(int, string) given.'
 			identifier: paramOut.type
 			count: 2
@@ -2077,8 +2155,8 @@ parameters:
 			path: src/Parser.php
 
 		-
-			rawMessage: Property ScssPhp\ScssPhp\Parser::$utf8 has no type specified.
-			identifier: missingType.property
+			rawMessage: 'Property ScssPhp\ScssPhp\Block\WhileBlock::$cond (array) does not accept array|ScssPhp\ScssPhp\Node\Number.'
+			identifier: assign.propertyType
 			count: 1
 			path: src/Parser.php
 
@@ -2101,20 +2179,26 @@ parameters:
 			path: src/Parser.php
 
 		-
+			rawMessage: Value assigned to variable $s is never read.
+			identifier: assign.unused
+			count: 1
+			path: src/Parser.php
+
+		-
 			rawMessage: Variable $cacheKey might not be defined.
 			identifier: variable.undefined
 			count: 1
 			path: src/Parser.php
 
 		-
-			rawMessage: 'Variable $dirValue in isset() always exists and is not nullable.'
-			identifier: isset.variable
+			rawMessage: Variable $dirValue might not be defined.
+			identifier: variable.undefined
 			count: 1
 			path: src/Parser.php
 
 		-
-			rawMessage: Variable $dirValue might not be defined.
-			identifier: variable.undefined
+			rawMessage: Variable $inParens is never read.
+			identifier: variable.unused
 			count: 1
 			path: src/Parser.php
 
@@ -2131,16 +2215,22 @@ parameters:
 			path: src/Parser.php
 
 		-
-			rawMessage: 'Variable $retVal in isset() always exists and is not nullable.'
-			identifier: isset.variable
+			rawMessage: Variable $t1 is never read.
+			identifier: variable.unused
 			count: 1
 			path: src/Parser.php
 
 		-
-			rawMessage: Variable $tok might not be defined.
-			identifier: variable.undefined
+			rawMessage: Variable $t2 is never read.
+			identifier: variable.unused
 			count: 1
 			path: src/Parser.php
+
+		-
+			rawMessage: 'Cannot unset offset ''sourceRoot'' on array{version: 3, file?: non-falsy-string, sources: non-empty-list<string>, names: array{}, mappings: string, sourcesContent?: array<string>|null}.'
+			identifier: unset.offset
+			count: 1
+			path: src/SourceMap/SourceMapGenerator.php
 
 		-
 			rawMessage: 'Method ScssPhp\ScssPhp\SourceMap\SourceMapGenerator::getSourcesContent() should return array<string>|null but returns list<string|false>.'
