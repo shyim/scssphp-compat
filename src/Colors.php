@@ -189,16 +189,26 @@ class Colors
      */
     public static function colorNameToRGBa($colorName)
     {
-        if (\is_string($colorName) && isset(static::$cssColors[$colorName])) {
-            $rgba = explode(',', static::$cssColors[$colorName]);
-
-            // only case with opacity is transparent, with opacity=0, so we can intval on opacity also
-            $rgba = array_map('intval', $rgba);
-
-            return $rgba;
+        if (!\is_string($colorName) || !isset(static::$cssColors[$colorName])) {
+            return null;
         }
 
-        return null;
+        if (static::class === self::class) {
+            static $cache = [];
+
+            if (isset($cache[$colorName])) {
+                return $cache[$colorName];
+            }
+
+            $rgba = explode(',', self::$cssColors[$colorName]);
+
+            return $cache[$colorName] = array_map('intval', $rgba);
+        }
+
+        $rgba = explode(',', static::$cssColors[$colorName]);
+
+        // only case with opacity is transparent, with opacity=0, so we can intval on opacity also
+        return array_map('intval', $rgba);
     }
 
     /**

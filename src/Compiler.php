@@ -371,9 +371,56 @@ class Compiler
     private $logger;
 
     /**
+     * Empty rest argument list (comma-separated) for native function fast path.
+     *
+     * @var array{0: string, 1: string, 2: list<mixed>, 3: array<string, mixed>}
+     */
+    private static $emptyRestArgumentList = [Type::T_LIST, ',', [], []];
+
+    /**
      * @var array<string, bool>
      */
     private $warnedChildFunctions = [];
+
+    /**
+     * @var bool
+     */
+    private $isBaseCompiler = false;
+
+    /**
+     * @var string
+     */
+    private $specialContentKey = '%content';
+
+    /**
+     * @var array<string, bool>
+     */
+    private $definedFunctions = [];
+
+    /**
+     * @var int
+     */
+    private $callStackDepth = 0;
+
+    /**
+     * Whether any variable in scope might hold an unreduced AST value (only
+     * possible via addVariables()/injectVariables() or custom PHP functions).
+     *
+     * @var bool
+     */
+    private $hasUnreducedVars = false;
+
+    /**
+     * Cached built-in `lib*` function metadata for the base Compiler.
+     *
+     * @var array<string, array{0: string, 1: array<mixed>, 2: non-empty-list<array{arguments: list<array{0: string, 1: string, 2: array<mixed>|Number|null}>, rest_argument: string|null}>, 3: array{0: int, 1: int, 2: list<array<mixed>|Number|null>, 3: bool}|null, 4: bool, 5: bool}|'nonstandard'|false>
+     */
+    private static $builtinMetaCache = [];
+
+    /**
+     * Control characters (ASCII < 0x20) used as a fast strcspn mask.
+     */
+    private const CONTROL_CHARS = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f";
 
     /**
      * Constructor
@@ -384,6 +431,8 @@ class Compiler
     public function __construct($cacheOptions = null)
     {
         $this->sourceNames = [];
+        $this->isBaseCompiler = \get_class($this) === self::class;
+        $this->specialContentKey = static::$namespaces['special'] . 'content';
 
         if ($cacheOptions) {
             $this->cache = new Cache($cacheOptions);
@@ -541,6 +590,10 @@ class Compiler
         $this->importedFiles = [];
         $this->resolvedImports = [];
         $this->loadedModules = [];
+        $this->definedFunctions = [];
+        $this->callStack = [];
+        $this->callStackDepth = 0;
+        $this->hasUnreducedVars = $this->registeredVars !== [] || $this->userFunctions !== [];
 
         if (!\is_null($path) && is_file($path)) {
             $path = realpath($path) ?: $path;
@@ -2361,9 +2414,10 @@ class Compiler
           Parser::SOURCE_LINE => $this->sourceLine,
           Parser::SOURCE_COLUMN => $this->sourceColumn
         ];
+        $this->callStackDepth++;
 
         // infinite calling loop
-        if (\count($this->callStack) > 25000) {
+        if ($this->callStackDepth > 25000) {
             // not displayed but you can var_dump it to deep debug
             $msg = $this->callStackMessage(true, 100);
             $msg = 'Infinite calling loop';
@@ -2378,6 +2432,7 @@ class Compiler
     protected function popCallStack()
     {
         array_pop($this->callStack);
+        $this->callStackDepth--;
     }
 
     /**
@@ -2391,6 +2446,92 @@ class Compiler
      */
     protected function compileChildren($stms, OutputBlock $out, $traceName = '')
     {
+        if ($this->isBaseCompiler) {
+            $fastStack = $traceName === '';
+            if ($fastStack) {
+                if (++$this->callStackDepth > 25000) {
+                    throw $this->error('Infinite calling loop');
+                }
+            } else {
+                $this->pushCallStack($traceName);
+            }
+
+            static $assignNormCache = [];
+
+            foreach ($stms as $stm) {
+                // Fast inline path for plain variable assignments ($var: expr;),
+                // which make up ~80% of statements inside @function / loop bodies.
+                if ($stm[0] === Type::T_ASSIGN && $stm[1][0] === Type::T_VARIABLE && empty($stm[3])) {
+                    if (isset($stm[Parser::SOURCE_LINE])) {
+                        $this->sourceIndex  = $stm[Parser::SOURCE_INDEX] ?? null;
+                        $this->sourceLine   = $stm[Parser::SOURCE_LINE];
+                        $this->sourceColumn = $stm[Parser::SOURCE_COLUMN] ?? -1;
+                    }
+
+                    $value = $stm[2];
+                    if ($value instanceof Number) {
+                        $reduced = $value;
+                    } elseif ($value[0] === Type::T_VARIABLE) {
+                        $vName = $value[1];
+                        $reduced = ($this->storeEnv === null && isset($this->env->store[$vName]))
+                            ? $this->env->store[$vName]
+                            : $this->get($vName);
+                        if (
+                            $this->hasUnreducedVars
+                            && !($reduced instanceof Number)
+                            && $reduced[0] !== Type::T_KEYWORD
+                            && $reduced[0] !== Type::T_NULL
+                            && $reduced[0] !== Type::T_COLOR
+                            && $reduced[0] !== Type::T_FUNCTION
+                        ) {
+                            $reduced = $this->reduce($reduced);
+                        }
+                    } elseif ($value[0] === Type::T_KEYWORD || $value[0] === Type::T_NULL || $value[0] === Type::T_COLOR) {
+                        $reduced = $value;
+                    } else {
+                        $reduced = $this->reduce($value);
+                    }
+
+                    $rawName = $stm[1][1];
+                    $normName = $assignNormCache[$rawName]
+                        ?? ($assignNormCache[$rawName] = strpos($rawName, '-') !== false ? str_replace('-', '_', $rawName) : $rawName);
+
+                    $targetEnv = $this->storeEnv ?? $this->env;
+                    $targetEnv->store[$normName] = $reduced;
+
+                    if (
+                        !($value instanceof Number)
+                        && ($value[0] === Type::T_LIST || ($value[0] === Type::T_EXPRESSION && $value[1] === '/'))
+                    ) {
+                        $targetEnv->storeUnreduced[$normName] = $value;
+                    } elseif (isset($targetEnv->storeUnreduced[$normName])) {
+                        unset($targetEnv->storeUnreduced[$normName]);
+                    }
+                    continue;
+                }
+
+                $ret = $this->compileChild($stm, $out);
+
+                if (isset($ret)) {
+                    if ($fastStack) {
+                        $this->callStackDepth--;
+                    } else {
+                        $this->popCallStack();
+                    }
+
+                    return $ret;
+                }
+            }
+
+            if ($fastStack) {
+                $this->callStackDepth--;
+            } else {
+                $this->popCallStack();
+            }
+
+            return null;
+        }
+
         $this->pushCallStack($traceName);
 
         foreach ($stms as $stm) {
@@ -2422,27 +2563,48 @@ class Compiler
      */
     protected function compileChildrenNoReturn($stms, OutputBlock $out, $selfParent = null, $traceName = '')
     {
-        $this->pushCallStack($traceName);
-
-        foreach ($stms as $stm) {
-            if ($selfParent && isset($stm[1]) && \is_object($stm[1]) && $stm[1] instanceof Block) {
-                $oldSelfParent = $stm[1]->selfParent;
-                $stm[1]->selfParent = $selfParent;
-                $ret = $this->compileChild($stm, $out);
-                $stm[1]->selfParent = $oldSelfParent;
-            } elseif ($selfParent && \in_array($stm[0], [Type::T_INCLUDE, Type::T_EXTEND])) {
-                $stm['selfParent'] = $selfParent;
-                $ret = $this->compileChild($stm, $out);
-            } else {
-                $ret = $this->compileChild($stm, $out);
+        $fastStack = $this->isBaseCompiler && $traceName === '';
+        if ($fastStack) {
+            if (++$this->callStackDepth > 25000) {
+                throw $this->error('Infinite calling loop');
             }
+        } else {
+            $this->pushCallStack($traceName);
+        }
 
-            if (isset($ret)) {
-                throw $this->error('@return may only be used within a function');
+        if ($selfParent) {
+            foreach ($stms as $stm) {
+                if (isset($stm[1]) && $stm[1] instanceof Block) {
+                    $oldSelfParent = $stm[1]->selfParent;
+                    $stm[1]->selfParent = $selfParent;
+                    $ret = $this->compileChild($stm, $out);
+                    $stm[1]->selfParent = $oldSelfParent;
+                } elseif ($stm[0] === Type::T_INCLUDE || $stm[0] === Type::T_EXTEND) {
+                    $stm['selfParent'] = $selfParent;
+                    $ret = $this->compileChild($stm, $out);
+                } else {
+                    $ret = $this->compileChild($stm, $out);
+                }
+
+                if (isset($ret)) {
+                    throw $this->error('@return may only be used within a function');
+                }
+            }
+        } else {
+            foreach ($stms as $stm) {
+                $ret = $this->compileChild($stm, $out);
+
+                if (isset($ret)) {
+                    throw $this->error('@return may only be used within a function');
+                }
             }
         }
 
-        $this->popCallStack();
+        if ($fastStack) {
+            $this->callStackDepth--;
+        } else {
+            $this->popCallStack();
+        }
     }
 
 
@@ -2978,9 +3140,9 @@ class Compiler
     protected function compileChild($child, OutputBlock $out)
     {
         if (isset($child[Parser::SOURCE_LINE])) {
-            $this->sourceIndex  = isset($child[Parser::SOURCE_INDEX]) ? $child[Parser::SOURCE_INDEX] : null;
+            $this->sourceIndex  = $child[Parser::SOURCE_INDEX] ?? null;
             $this->sourceLine   = $child[Parser::SOURCE_LINE];
-            $this->sourceColumn = isset($child[Parser::SOURCE_COLUMN]) ? $child[Parser::SOURCE_COLUMN] : -1;
+            $this->sourceColumn = $child[Parser::SOURCE_COLUMN] ?? -1;
         } elseif (\is_array($child) && isset($child[1]->sourceLine) && $child[1] instanceof Block) {
             $this->sourceIndex  = $child[1]->sourceIndex;
             $this->sourceLine   = $child[1]->sourceLine;
@@ -3038,10 +3200,10 @@ class Compiler
 
                 // if the value reduces to null from something else then
                 // the property should be discarded
-                if ($value[0] !== Type::T_NULL) {
-                    $value = $this->reduce($value);
+                if ($value instanceof Number || $value[0] !== Type::T_NULL) {
+                    $value = $value instanceof Number ? $value : $this->reduce($value);
 
-                    if ($value[0] === Type::T_NULL || $value === static::$nullString) {
+                    if (!($value instanceof Number) && ($value[0] === Type::T_NULL || $value === static::$nullString)) {
                         break;
                     }
                 }
@@ -3060,12 +3222,59 @@ class Compiler
                 list(, $name, $value) = $child;
 
                 if ($name[0] === Type::T_VARIABLE) {
-                    $flags     = isset($child[3]) ? $child[3] : [];
+                    if (empty($child[3])) {
+                        if ($this->isBaseCompiler) {
+                            if ($value instanceof Number) {
+                                $reduced = $value;
+                            } elseif ($value[0] === Type::T_VARIABLE) {
+                                $vName = $value[1];
+                                $reduced = ($this->storeEnv === null && isset($this->env->store[$vName]))
+                                    ? $this->env->store[$vName]
+                                    : $this->get($vName);
+                                if (!($reduced instanceof Number) && $reduced[0] !== Type::T_KEYWORD && $reduced[0] !== Type::T_NULL && $reduced[0] !== Type::T_COLOR && $reduced[0] !== Type::T_FUNCTION) {
+                                    $reduced = $this->reduce($reduced);
+                                }
+                            } elseif ($value[0] === Type::T_KEYWORD || $value[0] === Type::T_NULL || $value[0] === Type::T_COLOR) {
+                                $reduced = $value;
+                            } else {
+                                $reduced = $this->reduce($value);
+                            }
+
+                            static $assignNormCache = [];
+                            $rawName = $name[1];
+                            if (isset($assignNormCache[$rawName])) {
+                                $normName = $assignNormCache[$rawName];
+                            } else {
+                                $normName = $assignNormCache[$rawName] = strpos($rawName, '-') !== false ? str_replace('-', '_', $rawName) : $rawName;
+                            }
+
+                            $targetEnv = $this->storeEnv ?? $this->env;
+                            $targetEnv->store[$normName] = $reduced;
+
+                            // storeUnreduced is only ever consulted for CSS '/' shorthands
+                            // (font, grid-row, grid-column, border-radius), so avoid allocating
+                            // and populating storeUnreduced on ordinary numeric/scalar assignments.
+                            if (
+                                !($value instanceof Number)
+                                && ($value[0] === Type::T_LIST || ($value[0] === Type::T_EXPRESSION && $value[1] === '/'))
+                            ) {
+                                $targetEnv->storeUnreduced[$normName] = $value;
+                            } elseif (isset($targetEnv->storeUnreduced[$normName])) {
+                                unset($targetEnv->storeUnreduced[$normName]);
+                            }
+                            break;
+                        }
+
+                        $this->set($name[1], $value instanceof Number ? $value : $this->reduce($value), true, null, $value);
+                        break;
+                    }
+
+                    $flags     = $child[3];
                     $isDefault = \in_array('!default', $flags);
                     $isGlobal  = \in_array('!global', $flags);
 
                     if ($isGlobal) {
-                        $this->set($name[1], $this->reduce($value), false, $this->rootEnv, $value);
+                        $this->set($name[1], $value instanceof Number ? $value : $this->reduce($value), false, $this->rootEnv, $value);
                         break;
                     }
 
@@ -3074,7 +3283,7 @@ class Compiler
                         $result === static::$null);
 
                     if (! $isDefault || $shouldSet) {
-                        $this->set($name[1], $this->reduce($value), true, null, $value);
+                        $this->set($name[1], $value instanceof Number ? $value : $this->reduce($value), true, null, $value);
                     }
                     break;
                 }
@@ -3082,7 +3291,12 @@ class Compiler
                 $compiledName = $this->compileValue($name);
 
                 // handle shorthand syntaxes : size / line-height...
-                if (\in_array($compiledName, ['font', 'grid-row', 'grid-column', 'border-radius'])) {
+                if (
+                    $compiledName === 'font'
+                    || $compiledName === 'grid-row'
+                    || $compiledName === 'grid-column'
+                    || $compiledName === 'border-radius'
+                ) {
                     if ($value[0] === Type::T_VARIABLE) {
                         // if the font value comes from variable, the content is already reduced
                         // (i.e., formulas were already calculated), so we need the original unreduced value
@@ -3160,10 +3374,10 @@ class Compiler
 
                 // if the value reduces to null from something else then
                 // the property should be discarded
-                if ($value[0] !== Type::T_NULL) {
-                    $value = $this->reduce($value);
+                if ($value instanceof Number || $value[0] !== Type::T_NULL) {
+                    $value = $value instanceof Number ? $value : $this->reduce($value);
 
-                    if ($value[0] === Type::T_NULL || $value === static::$nullString) {
+                    if (!($value instanceof Number) && ($value[0] === Type::T_NULL || $value === static::$nullString)) {
                         break;
                     }
                 }
@@ -3196,6 +3410,9 @@ class Compiler
                 assert($block instanceof CallableBlock);
                 // the block need to be able to go up to it's parent env to resolve vars
                 $block->parentEnv = $this->getStoreEnv();
+                if ($block->type === Type::T_FUNCTION) {
+                    $this->definedFunctions[$this->normalizeName($block->name)] = true;
+                }
                 $this->set(static::$namespaces[$block->type] . $block->name, $block, true);
                 break;
 
@@ -3244,18 +3461,49 @@ EOL;
                 break;
 
             case Type::T_IF:
-                list(, $if) = $child;
-                assert($if instanceof IfBlock);
+                /** @var IfBlock $if */
+                $if = $child[1];
 
-                if ($this->isTruthy($this->reduce($if->cond, true))) {
+                $cond = $this->reduce($if->cond, true);
+                if ($cond !== static::$false && $cond !== static::$null) {
+                    if ($this->isBaseCompiler) {
+                        if (++$this->callStackDepth > 25000) {
+                            throw $this->error('Infinite calling loop');
+                        }
+                        foreach ($if->children as $stm) {
+                            $ret = $this->compileChild($stm, $out);
+                            if (isset($ret)) {
+                                $this->callStackDepth--;
+                                return $ret;
+                            }
+                        }
+                        $this->callStackDepth--;
+                        return null;
+                    }
+
                     return $this->compileChildren($if->children, $out);
                 }
 
                 foreach ($if->cases as $case) {
                     if (
                         $case instanceof ElseBlock ||
-                        $case instanceof ElseifBlock && $this->isTruthy($this->reduce($case->cond))
+                        ($case instanceof ElseifBlock && ($caseCond = $this->reduce($case->cond)) !== static::$false && $caseCond !== static::$null)
                     ) {
+                        if ($this->isBaseCompiler) {
+                            if (++$this->callStackDepth > 25000) {
+                                throw $this->error('Infinite calling loop');
+                            }
+                            foreach ($case->children as $stm) {
+                                $ret = $this->compileChild($stm, $out);
+                                if (isset($ret)) {
+                                    $this->callStackDepth--;
+                                    return $ret;
+                                }
+                            }
+                            $this->callStackDepth--;
+                            return null;
+                        }
+
                         return $this->compileChildren($case->children, $out);
                     }
                 }
@@ -3297,8 +3545,97 @@ EOL;
                 break;
 
             case Type::T_WHILE:
-                list(, $while) = $child;
-                assert($while instanceof WhileBlock);
+                /** @var WhileBlock $while */
+                $while = $child[1];
+
+                if ($this->isBaseCompiler) {
+                    $whileCond = $while->cond;
+                    $whileChildren = $while->children;
+
+                    if (++$this->callStackDepth > 25000) {
+                        $this->callStackDepth--;
+                        throw $this->error('Infinite calling loop');
+                    }
+
+                    // Fast path for pure numeric @while loops (comparison condition
+                    // over local Number variables/constants and +/-/* assignments
+                    // preserving each target's units), avoiding per-iteration reduce()
+                    // frames and intermediate Number allocations.
+                    if (
+                        !$this->hasUnreducedVars
+                        && $this->storeEnv === null
+                        && $this->tryFastNumericWhile($whileCond, $whileChildren)
+                    ) {
+                        $this->callStackDepth--;
+                        break;
+                    }
+
+                    static $whileAssignNormCache = [];
+
+                    while (($cond = $this->reduce($whileCond, true)) !== static::$false && $cond !== static::$null) {
+                        foreach ($whileChildren as $stm) {
+                            if ($stm[0] === Type::T_ASSIGN && $stm[1][0] === Type::T_VARIABLE && empty($stm[3])) {
+                                if (isset($stm[Parser::SOURCE_LINE])) {
+                                    $this->sourceIndex  = $stm[Parser::SOURCE_INDEX] ?? null;
+                                    $this->sourceLine   = $stm[Parser::SOURCE_LINE];
+                                    $this->sourceColumn = $stm[Parser::SOURCE_COLUMN] ?? -1;
+                                }
+
+                                $value = $stm[2];
+                                if ($value instanceof Number) {
+                                    $reduced = $value;
+                                } elseif ($value[0] === Type::T_VARIABLE) {
+                                    $vName = $value[1];
+                                    $reduced = ($this->storeEnv === null && isset($this->env->store[$vName]))
+                                        ? $this->env->store[$vName]
+                                        : $this->get($vName);
+                                    if (
+                                        $this->hasUnreducedVars
+                                        && !($reduced instanceof Number)
+                                        && $reduced[0] !== Type::T_KEYWORD
+                                        && $reduced[0] !== Type::T_NULL
+                                        && $reduced[0] !== Type::T_COLOR
+                                        && $reduced[0] !== Type::T_FUNCTION
+                                    ) {
+                                        $reduced = $this->reduce($reduced);
+                                    }
+                                } elseif ($value[0] === Type::T_KEYWORD || $value[0] === Type::T_NULL || $value[0] === Type::T_COLOR) {
+                                    $reduced = $value;
+                                } else {
+                                    $reduced = $this->reduce($value);
+                                }
+
+                                $rawName = $stm[1][1];
+                                $normName = $whileAssignNormCache[$rawName]
+                                    ?? ($whileAssignNormCache[$rawName] = strpos($rawName, '-') !== false ? str_replace('-', '_', $rawName) : $rawName);
+
+                                $targetEnv = $this->storeEnv ?? $this->env;
+                                $targetEnv->store[$normName] = $reduced;
+
+                                if (
+                                    !($value instanceof Number)
+                                    && ($value[0] === Type::T_LIST || ($value[0] === Type::T_EXPRESSION && $value[1] === '/'))
+                                ) {
+                                    $targetEnv->storeUnreduced[$normName] = $value;
+                                } elseif (isset($targetEnv->storeUnreduced[$normName])) {
+                                    unset($targetEnv->storeUnreduced[$normName]);
+                                }
+                                continue;
+                            }
+
+                            $ret = $this->compileChild($stm, $out);
+
+                            if (isset($ret)) {
+                                $this->callStackDepth--;
+
+                                return $ret;
+                            }
+                        }
+                    }
+
+                    $this->callStackDepth--;
+                    break;
+                }
 
                 while ($this->isTruthy($this->reduce($while->cond, true))) {
                     $ret = $this->compileChildren($while->children, $out);
@@ -3356,7 +3693,23 @@ EOL;
                 break;
 
             case Type::T_RETURN:
-                return $this->reduce($child[1], true);
+                $retExpr = $child[1];
+                if ($retExpr instanceof Number) {
+                    return $retExpr;
+                }
+                if ($this->isBaseCompiler && $retExpr[0] === Type::T_VARIABLE) {
+                    $vName = $retExpr[1];
+                    $val = ($this->storeEnv === null && isset($this->env->store[$vName]))
+                        ? $this->env->store[$vName]
+                        : $this->get($vName);
+                    if (!$this->hasUnreducedVars || $val instanceof Number || ($val[0] === Type::T_KEYWORD || $val[0] === Type::T_NULL || $val[0] === Type::T_COLOR || $val[0] === Type::T_FUNCTION)) {
+                        return $val;
+                    }
+
+                    return $this->reduce($val);
+                }
+
+                return $this->reduce($retExpr, true);
 
             case Type::T_NESTED_PROPERTY:
                 $this->compileNestedPropertiesBlock($child[1], $out);
@@ -3505,6 +3858,221 @@ EOL;
     }
 
     /**
+     * Attempts to execute a pure numeric `@while` loop directly on scalar PHP
+     * dimensions when the condition is a simple numeric comparison (`>=`, `>`,
+     * `<=`, `<`) and the body consists solely of plain variable assignments
+     * (`+`, `-`, `*`) that preserve every variable's units.
+     *
+     * Returns true if the loop was executed to completion; returns false
+     * without mutating any state so the caller can fall back to the general loop.
+     *
+     * @param array<mixed>|Number $cond
+     * @param array<int, array<mixed>> $children
+     *
+     * @return bool
+     */
+    private function tryFastNumericWhile($cond, array $children)
+    {
+        if (!\is_array($cond) || $cond[0] !== Type::T_EXPRESSION) {
+            return false;
+        }
+
+        $condOp = $cond[1];
+        if ($condOp !== '>=' && $condOp !== '>' && $condOp !== '<=' && $condOp !== '<') {
+            return false;
+        }
+
+        $env = $this->env;
+        $store = $env->store;
+        $storeUnreduced = $env->storeUnreduced;
+        $nums = [];
+        $dims = [];
+
+        $cLeftNode = $cond[2];
+        $cLeftVar = null;
+        $cLeftConst = 0;
+        if ($cLeftNode instanceof Number) {
+            $cLeftNum = $cLeftNode;
+            $cLeftConst = $cLeftNode->dimension;
+        } elseif ($cLeftNode[0] === Type::T_VARIABLE) {
+            $v = $cLeftNode[1];
+            if (!isset($store[$v]) || !($store[$v] instanceof Number)) {
+                return false;
+            }
+            $cLeftVar = $v;
+            $cLeftNum = $nums[$v] = $store[$v];
+            $dims[$v] = $cLeftNum->dimension;
+        } else {
+            return false;
+        }
+
+        $cRightNode = $cond[3];
+        $cRightVar = null;
+        $cRightConst = 0;
+        if ($cRightNode instanceof Number) {
+            $cRightNum = $cRightNode;
+            $cRightConst = $cRightNode->dimension;
+        } elseif ($cRightNode[0] === Type::T_VARIABLE) {
+            $v = $cRightNode[1];
+            if (!isset($store[$v]) || !($store[$v] instanceof Number)) {
+                return false;
+            }
+            $cRightVar = $v;
+            $cRightNum = $nums[$v] = $store[$v];
+            $dims[$v] = $cRightNum->dimension;
+        } else {
+            return false;
+        }
+
+        if (
+            !$cLeftNum->isUnitless
+            && !$cRightNum->isUnitless
+            && ($cLeftNum->numeratorUnits !== $cRightNum->numeratorUnits || $cLeftNum->denominatorUnits !== $cRightNum->denominatorUnits)
+        ) {
+            return false;
+        }
+
+        // Validate and plan every statement in the loop body.
+        $ops = [];
+        $modified = [];
+
+        foreach ($children as $stm) {
+            if ($stm[0] !== Type::T_ASSIGN || $stm[1][0] !== Type::T_VARIABLE || !empty($stm[3])) {
+                return false;
+            }
+
+            $target = $stm[1][1];
+            if (!isset($store[$target]) || !($store[$target] instanceof Number) || isset($storeUnreduced[$target])) {
+                return false;
+            }
+            $targetNum = $nums[$target] = $store[$target];
+            $dims[$target] = $targetNum->dimension;
+            $modified[$target] = true;
+
+            $expr = $stm[2];
+            if (!\is_array($expr) || $expr[0] !== Type::T_EXPRESSION) {
+                return false;
+            }
+
+            $eOp = $expr[1];
+            if ($eOp !== '-' && $eOp !== '+' && $eOp !== '*') {
+                return false;
+            }
+
+            $eLNode = $expr[2];
+            $eLVar = null;
+            $eLConst = 0;
+            if ($eLNode instanceof Number) {
+                $eLNum = $eLNode;
+                $eLConst = $eLNode->dimension;
+            } elseif ($eLNode[0] === Type::T_VARIABLE) {
+                $v = $eLNode[1];
+                if (!isset($store[$v]) || !($store[$v] instanceof Number)) {
+                    return false;
+                }
+                $eLVar = $v;
+                $eLNum = $nums[$v] = $store[$v];
+                $dims[$v] = $eLNum->dimension;
+            } else {
+                return false;
+            }
+
+            $eRNode = $expr[3];
+            $eRVar = null;
+            $eRConst = 0;
+            if ($eRNode instanceof Number) {
+                $eRNum = $eRNode;
+                $eRConst = $eRNode->dimension;
+            } elseif ($eRNode[0] === Type::T_VARIABLE) {
+                $v = $eRNode[1];
+                if (!isset($store[$v]) || !($store[$v] instanceof Number)) {
+                    return false;
+                }
+                $eRVar = $v;
+                $eRNum = $nums[$v] = $store[$v];
+                $dims[$v] = $eRNum->dimension;
+            } else {
+                return false;
+            }
+
+            // Ensure unit compatibility and that the result units match $targetNum's units.
+            if ($eOp === '*') {
+                if (!$eLNum->isUnitless && !$eRNum->isUnitless) {
+                    return false;
+                }
+                $resNum = $eLNum->isUnitless ? $eRNum : $eLNum;
+                if ($resNum->numeratorUnits !== $targetNum->numeratorUnits || $resNum->denominatorUnits !== $targetNum->denominatorUnits) {
+                    return false;
+                }
+            } else {
+                if (
+                    !$eLNum->isUnitless
+                    && !$eRNum->isUnitless
+                    && ($eLNum->numeratorUnits !== $eRNum->numeratorUnits || $eLNum->denominatorUnits !== $eRNum->denominatorUnits)
+                ) {
+                    return false;
+                }
+                $resNum = $eLNum->isUnitless ? $eRNum : $eLNum;
+                if ($resNum->numeratorUnits !== $targetNum->numeratorUnits || $resNum->denominatorUnits !== $targetNum->denominatorUnits) {
+                    return false;
+                }
+            }
+
+            $ops[] = [$target, $eOp, $eLVar, $eLConst, $eRVar, $eRConst];
+        }
+
+        $ran = false;
+
+        for (;;) {
+            $lv = $cLeftVar !== null ? $dims[$cLeftVar] : $cLeftConst;
+            $rv = $cRightVar !== null ? $dims[$cRightVar] : $cRightConst;
+
+            if ($condOp === '>=') {
+                if (!($lv >= $rv)) {
+                    break;
+                }
+            } elseif ($condOp === '>') {
+                if (!($lv > $rv)) {
+                    break;
+                }
+            } elseif ($condOp === '<=') {
+                if (!($lv <= $rv)) {
+                    break;
+                }
+            } else {
+                if (!($lv < $rv)) {
+                    break;
+                }
+            }
+
+            $ran = true;
+
+            foreach ($ops as $opSpec) {
+                $a = $opSpec[2] !== null ? $dims[$opSpec[2]] : $opSpec[3];
+                $b = $opSpec[4] !== null ? $dims[$opSpec[4]] : $opSpec[5];
+
+                if ($opSpec[1] === '-') {
+                    $dims[$opSpec[0]] = $a - $b;
+                } elseif ($opSpec[1] === '+') {
+                    $dims[$opSpec[0]] = $a + $b;
+                } else {
+                    $dims[$opSpec[0]] = $a * $b;
+                }
+            }
+        }
+
+        if ($ran) {
+            foreach ($modified as $target => $_) {
+                $n = clone $nums[$target];
+                $n->dimension = $dims[$target];
+                $env->store[$target] = $n;
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * Reduce expression to string
      *
      * @param array $exp
@@ -3576,6 +4144,10 @@ EOL;
      */
     protected function shouldEval($value)
     {
+        if ($value instanceof Number) {
+            return false;
+        }
+
         switch ($value[0]) {
             case Type::T_EXPRESSION:
                 if ($value[1] === '/') {
@@ -3607,6 +4179,299 @@ EOL;
 
         switch ($value[0]) {
             case Type::T_EXPRESSION:
+                if ($this->isBaseCompiler) {
+                    $op = $value[1];
+                    $left = $value[2];
+                    $right = $value[3];
+
+                    if (!($left instanceof Number)) {
+                        $lKind = $left[0];
+                        if ($lKind === Type::T_VARIABLE) {
+                            $vName = $left[1];
+                            $left = ($this->storeEnv === null && isset($this->env->store[$vName]))
+                                ? $this->env->store[$vName]
+                                : $this->get($vName);
+                            if (
+                                $this->hasUnreducedVars
+                                && !($left instanceof Number)
+                                && $left[0] !== Type::T_KEYWORD
+                                && $left[0] !== Type::T_NULL
+                                && $left[0] !== Type::T_COLOR
+                                && $left[0] !== Type::T_FUNCTION
+                            ) {
+                                $left = $this->reduce($left);
+                            }
+                        } elseif ($lKind !== Type::T_KEYWORD && $lKind !== Type::T_NULL && $lKind !== Type::T_COLOR && $lKind !== Type::T_FUNCTION) {
+                            $left = $this->reduce($left, true);
+                        }
+                    }
+
+                    if ($op === '-' || $op === '+' || $op === '*' || $op === '>=' || $op === '>' || $op === '<=' || $op === '<' || $op === '==' || $op === '!=') {
+                        if (!($right instanceof Number)) {
+                            $rKind = $right[0];
+                            if ($rKind === Type::T_VARIABLE) {
+                                $vName = $right[1];
+                                $right = ($this->storeEnv === null && isset($this->env->store[$vName]))
+                                    ? $this->env->store[$vName]
+                                    : $this->get($vName);
+                                if (
+                                    $this->hasUnreducedVars
+                                    && !($right instanceof Number)
+                                    && $right[0] !== Type::T_KEYWORD
+                                    && $right[0] !== Type::T_NULL
+                                    && $right[0] !== Type::T_COLOR
+                                    && $right[0] !== Type::T_FUNCTION
+                                ) {
+                                    $right = $this->reduce($right);
+                                }
+                            } elseif ($rKind !== Type::T_KEYWORD && $rKind !== Type::T_NULL && $rKind !== Type::T_COLOR && $rKind !== Type::T_FUNCTION) {
+                                $right = $this->reduce($right, true);
+                            }
+                        }
+
+                        if ($left instanceof Number && $right instanceof Number) {
+                            switch ($op) {
+                                case '+':
+                                    if ($right->isUnitless || ($left->numeratorUnits === $right->numeratorUnits && $left->denominatorUnits === $right->denominatorUnits)) {
+                                        $n = clone $left;
+                                        $n->dimension = $left->dimension + $right->dimension;
+
+                                        return $n;
+                                    }
+                                    if ($left->isUnitless) {
+                                        $n = clone $right;
+                                        $n->dimension = $left->dimension + $right->dimension;
+
+                                        return $n;
+                                    }
+
+                                    return $left->plus($right);
+
+                                case '-':
+                                    if ($right->isUnitless || ($left->numeratorUnits === $right->numeratorUnits && $left->denominatorUnits === $right->denominatorUnits)) {
+                                        $n = clone $left;
+                                        $n->dimension = $left->dimension - $right->dimension;
+
+                                        return $n;
+                                    }
+                                    if ($left->isUnitless) {
+                                        $n = clone $right;
+                                        $n->dimension = $left->dimension - $right->dimension;
+
+                                        return $n;
+                                    }
+
+                                    return $left->minus($right);
+
+                                case '*':
+                                    if ($right->isUnitless) {
+                                        $n = clone $left;
+                                        $n->dimension = $left->dimension * $right->dimension;
+
+                                        return $n;
+                                    }
+                                    if ($left->isUnitless) {
+                                        $n = clone $right;
+                                        $n->dimension = $left->dimension * $right->dimension;
+
+                                        return $n;
+                                    }
+
+                                    return $left->times($right);
+
+                                case '>=':
+                                    return (($left->isUnitless || $right->isUnitless || ($left->numeratorUnits === $right->numeratorUnits && $left->denominatorUnits === $right->denominatorUnits))
+                                        ? $left->dimension >= $right->dimension
+                                        : $left->greaterThanOrEqual($right))
+                                        ? static::$true : static::$false;
+
+                                case '>':
+                                    return (($left->isUnitless || $right->isUnitless || ($left->numeratorUnits === $right->numeratorUnits && $left->denominatorUnits === $right->denominatorUnits))
+                                        ? $left->dimension > $right->dimension
+                                        : $left->greaterThan($right))
+                                        ? static::$true : static::$false;
+
+                                case '<=':
+                                    return (($left->isUnitless || $right->isUnitless || ($left->numeratorUnits === $right->numeratorUnits && $left->denominatorUnits === $right->denominatorUnits))
+                                        ? $left->dimension <= $right->dimension
+                                        : $left->lessThanOrEqual($right))
+                                        ? static::$true : static::$false;
+
+                                case '<':
+                                    return (($left->isUnitless || $right->isUnitless || ($left->numeratorUnits === $right->numeratorUnits && $left->denominatorUnits === $right->denominatorUnits))
+                                        ? $left->dimension < $right->dimension
+                                        : $left->lessThan($right))
+                                        ? static::$true : static::$false;
+
+                                case '==':
+                                    if ($left->isUnitless !== $right->isUnitless) {
+                                        return static::$false;
+                                    }
+
+                                    return $left->equals($right) ? static::$true : static::$false;
+
+                                case '!=':
+                                    if ($left->isUnitless !== $right->isUnitless) {
+                                        return static::$true;
+                                    }
+
+                                    return $left->equals($right) ? static::$false : static::$true;
+                            }
+                        }
+                    } elseif ($op === 'and') {
+                        $inParens = $value[4];
+                        if (!$inExp && !$inParens) {
+                            $inExp = $this->shouldEval($value[2]) || $this->shouldEval($right);
+                        }
+                        if ($inParens || $inExp) {
+                            if ($left === static::$false || $left === static::$null) {
+                                return $left;
+                            }
+                            if ($left === static::$true) {
+                                return $right instanceof Number ? $right : $this->reduce($right, true);
+                            }
+                        }
+                    } elseif ($op === 'or') {
+                        $inParens = $value[4];
+                        if (!$inExp && !$inParens) {
+                            $inExp = $this->shouldEval($value[2]) || $this->shouldEval($right);
+                        }
+                        if ($inParens || $inExp) {
+                            if ($left === static::$true) {
+                                return $left;
+                            }
+                            if ($left === static::$false || $left === static::$null) {
+                                return $right instanceof Number ? $right : $this->reduce($right, true);
+                            }
+                        }
+                    } else {
+                        $inParens = $value[4];
+                        if (!$inExp && !$inParens && ($op === '/' || !isset(static::$operatorNames[$op]))) {
+                            $inExp = $this->shouldEval($value[2]) || $this->shouldEval($right);
+                        }
+
+                        if (!($right instanceof Number)) {
+                            $rKind = $right[0];
+                            if ($rKind === Type::T_VARIABLE) {
+                                $vName = $right[1];
+                                $right = ($this->storeEnv === null && isset($this->env->store[$vName]))
+                                    ? $this->env->store[$vName]
+                                    : $this->get($vName);
+                                if (
+                                    $this->hasUnreducedVars
+                                    && !($right instanceof Number)
+                                    && $right[0] !== Type::T_KEYWORD
+                                    && $right[0] !== Type::T_NULL
+                                    && $right[0] !== Type::T_COLOR
+                                    && $right[0] !== Type::T_FUNCTION
+                                ) {
+                                    $right = $this->reduce($right);
+                                }
+                            } elseif ($rKind !== Type::T_KEYWORD && $rKind !== Type::T_NULL && $rKind !== Type::T_COLOR && $rKind !== Type::T_FUNCTION) {
+                                $right = $this->reduce($right, true);
+                            }
+                        }
+
+                        // special case: looks like css shorthand
+                        if (
+                            $op === '/' && ! $inParens && ! $inExp &&
+                            ($right instanceof Number
+                                ? ! $right->isUnitless
+                                : (isset($right[2]) && $right[2] != ''))
+                        ) {
+                            return $this->expToString($value);
+                        }
+
+                        if ($left instanceof Number && $right instanceof Number) {
+                            if ($op === '/') {
+                                return $left->dividedBy($right);
+                            }
+                            if ($op === '%') {
+                                return $left->modulo($right);
+                            }
+                            $lowerOp = strtolower($op);
+                            if ($lowerOp === 'and') {
+                                $out = $this->opAnd($left, $right, $inParens || $inExp);
+                                return isset($out) ? $out : $this->expToString($value);
+                            }
+                            if ($lowerOp === 'or') {
+                                $out = $this->opOr($left, $right, $inParens || $inExp);
+                                return isset($out) ? $out : $this->expToString($value);
+                            }
+
+                            return $this->expToString($value);
+                        }
+                    }
+
+                    if ($left instanceof Number && $right instanceof Number) {
+                        if ($op === 'and') {
+                            $out = $this->opAnd($left, $right, $value[4] || $inExp);
+                            return isset($out) ? $out : $this->expToString($value);
+                        }
+                        if ($op === 'or') {
+                            $out = $this->opOr($left, $right, $value[4] || $inExp);
+                            return isset($out) ? $out : $this->expToString($value);
+                        }
+                        return $this->expToString($value);
+                    }
+
+                    if (!($left instanceof Number) && ($left[0] === Type::T_COLOR || ($left[0] === Type::T_KEYWORD && $left !== static::$true && $left !== static::$false))) {
+                        if ($color = $this->coerceColor($left)) {
+                            $left = $color;
+                        }
+                    }
+
+                    if (!($right instanceof Number) && ($right[0] === Type::T_COLOR || ($right[0] === Type::T_KEYWORD && $right !== static::$true && $right !== static::$false))) {
+                        if ($color = $this->coerceColor($right)) {
+                            $right = $color;
+                        }
+                    }
+
+                    $ltype = $left instanceof Number ? Type::T_NUMBER : $left[0];
+                    $rtype = $right instanceof Number ? Type::T_NUMBER : $right[0];
+
+                    if ($ltype === Type::T_COLOR && $rtype === Type::T_COLOR) {
+                        $out = $this->opColorColor($op, $left, $right);
+                    } elseif ($ltype === Type::T_COLOR && $rtype === Type::T_NUMBER) {
+                        $out = $this->opColorNumber($op, $left, $right);
+                    } elseif ($ltype === Type::T_NUMBER && $rtype === Type::T_COLOR) {
+                        $out = $this->opNumberColor($op, $left, $right);
+                    } else {
+                        switch ($op) {
+                            case '+':
+                                $out = $this->opAdd($left, $right);
+                                break;
+                            case 'and':
+                                $out = $this->opAnd($left, $right, $value[4] || $inExp);
+                                break;
+                            case 'or':
+                                $out = $this->opOr($left, $right, $value[4] || $inExp);
+                                break;
+                            case '==':
+                                $out = $this->opEq($left, $right);
+                                break;
+                            case '!=':
+                                $out = $this->opNeq($left, $right);
+                                break;
+                            default:
+                                $lowerOp = strtolower($op);
+                                if ($lowerOp === 'and') {
+                                    $out = $this->opAnd($left, $right, $value[4] || $inExp);
+                                } elseif ($lowerOp === 'or') {
+                                    $out = $this->opOr($left, $right, $value[4] || $inExp);
+                                } else {
+                                    $out = null;
+                                }
+                        }
+                    }
+
+                    if (isset($out)) {
+                        return $out;
+                    }
+
+                    return $this->expToString($value);
+                }
+
                 list(, $op, $left, $right, $inParens) = $value;
 
                 $opName = isset(static::$operatorNames[$op]) ? static::$operatorNames[$op] : $op;
@@ -3677,8 +4542,10 @@ EOL;
             case Type::T_UNARY:
                 list(, $op, $exp, $inParens) = $value;
 
-                $inExp = $inExp || $this->shouldEval($exp);
-                $exp = $this->reduce($exp);
+                if (!($exp instanceof Number)) {
+                    $inExp = $inExp || $this->shouldEval($exp);
+                    $exp = $this->reduce($exp);
+                }
 
                 if ($exp instanceof Number) {
                     switch ($op) {
@@ -3705,14 +4572,36 @@ EOL;
                 return [Type::T_STRING, '', [$op, $exp]];
 
             case Type::T_VARIABLE:
-                $variableValue = $this->get($value[1]);
+                $vName = $value[1];
+                if ($this->isBaseCompiler) {
+                    $variableValue = ($this->storeEnv === null && isset($this->env->store[$vName]))
+                        ? $this->env->store[$vName]
+                        : $this->get($vName);
 
-                // A Number is already fully reduced, so reduce() would just return
-                // it unchanged. Variables resolve to a Number very frequently (most
-                // of the variable lookups in arithmetic-heavy stylesheets), so this
-                // short-circuit removes a large number of redundant reduce() calls.
+                    if (!$this->hasUnreducedVars) {
+                        return $variableValue;
+                    }
+                } else {
+                    $variableValue = $this->get($vName);
+                }
+
+                // Numbers, keywords, null, colors, and CSS functions are already fully reduced,
+                // so avoid a redundant recursive reduce() call.
                 if ($variableValue instanceof Number) {
                     return $variableValue;
+                }
+
+                if (\is_array($variableValue)) {
+                    $varType = $variableValue[0];
+                    if (
+                        $varType === Type::T_KEYWORD
+                        || $varType === Type::T_NULL
+                        || $varType === Type::T_COLOR
+                        || $varType === Type::T_FUNCTION
+                        || $varType === Type::T_FUNCTION_REFERENCE
+                    ) {
+                        return $variableValue;
+                    }
                 }
 
                 return $this->reduce($variableValue);
@@ -3759,7 +4648,12 @@ EOL;
                 return $value;
 
             case Type::T_STRING:
-                if (self::valueListIsReduced($value[2])) {
+                $strParts = $value[2];
+                if ((\count($strParts) === 1 && \is_string($strParts[0])) || $strParts === []) {
+                    return $value;
+                }
+
+                if (self::valueListIsReduced($strParts)) {
                     return $value;
                 }
 
@@ -3829,6 +4723,33 @@ EOL;
                 case Type::T_NULL:
                 case Type::T_COLOR:
                 case Type::T_NUMBER:
+                case Type::T_FUNCTION:
+                case Type::T_FUNCTION_REFERENCE:
+                    break;
+
+                case Type::T_STRING:
+                    $strParts = $item[2];
+                    if ((\count($strParts) === 1 && \is_string($strParts[0])) || $strParts === []) {
+                        break;
+                    }
+                    if (!self::valueListIsReduced($strParts)) {
+                        return false;
+                    }
+                    break;
+
+                case Type::T_LIST:
+                    if (
+                        !self::valueListIsReduced($item[2])
+                        || (isset($item[3]) && \is_array($item[3]) && !self::valueListIsReduced($item[3]))
+                    ) {
+                        return false;
+                    }
+                    break;
+
+                case Type::T_MAP:
+                    if (!self::valueListIsReduced($item[1]) || !self::valueListIsReduced($item[2])) {
+                        return false;
+                    }
                     break;
 
                 default:
@@ -3849,6 +4770,208 @@ EOL;
      */
     protected function fncall($functionReference, $argValues)
     {
+        // Fast path for static function calls on the base Compiler: avoid
+        // allocating intermediate T_FUNCTION_REFERENCE arrays, walking the
+        // env chain when no @function with that name exists, and going through
+        // full prototype sorting for simple positional calls.
+        if ($this->isBaseCompiler && \is_string($functionReference) && strpos($functionReference, '.') === false) {
+            $name = $functionReference;
+
+            // Ultra-fast path for the built-in if($cond, $true, $false) ternary,
+            // which is the single hottest built-in function across Bootstrap & Foundation.
+            if (
+                $name === 'if'
+                && !isset($this->definedFunctions['if'])
+                && !isset($this->userFunctions['if'])
+                && \count($argValues) === 3
+                && empty($argValues[0][0]) && empty($argValues[0][2]) && $argValues[0] !== static::$null
+                && empty($argValues[1][0]) && empty($argValues[1][2]) && $argValues[1] !== static::$null
+                && empty($argValues[2][0]) && empty($argValues[2][2]) && $argValues[2] !== static::$null
+            ) {
+                $cond = $argValues[0][1];
+                $condVal = $cond instanceof Number ? $cond : $this->reduce($cond, true);
+                $branch = ($condVal === static::$false || $condVal === static::$null)
+                    ? $argValues[2][1]
+                    : $argValues[1][1];
+
+                return $branch instanceof Number ? $branch : $this->reduce($branch, true);
+            }
+
+            static $fnNormCache = [];
+            if (isset($fnNormCache[$name])) {
+                $normalizedName = $fnNormCache[$name];
+            } else {
+                $normalizedName = $fnNormCache[$name] = strpos($name, '-') !== false ? str_replace('-', '_', $name) : $name;
+            }
+
+            if (isset($this->definedFunctions[$normalizedName])) {
+                $func = $this->get(static::$namespaces['function'] . $name, false);
+                if ($func) {
+                    return $this->callScssFunction($func, $argValues);
+                }
+            }
+
+            if (isset($this->userFunctions[$normalizedName])) {
+                list($fn, $prototype) = $this->userFunctions[$normalizedName];
+                $lowerName = strtolower($name);
+                if (($lowerName === 'min' || $lowerName === 'max') && \count($argValues) >= 1) {
+                    $cssFunction = $this->cssValidArg(
+                        [Type::T_FUNCTION_CALL, $lowerName, $argValues],
+                        ['min', 'max', 'calc', 'env', 'var']
+                    );
+                    if ($cssFunction !== false) {
+                        return $cssFunction;
+                    }
+                }
+                $returnValue = $this->callNativeFunction($lowerName, $fn, $prototype, $argValues);
+
+                if (! isset($returnValue)) {
+                    return $this->fncall([Type::T_FUNCTION, $lowerName, [Type::T_LIST, ',', []]], $argValues);
+                }
+
+                return $returnValue;
+            }
+
+            $meta = self::$builtinMetaCache[$normalizedName] ?? $this->getBuiltinMeta($normalizedName);
+
+            if (\is_array($meta)) {
+                list($libName, $rawPrototype, , $fastSpec, , $isMinMax) = $meta;
+
+                if ($isMinMax && \count($argValues) >= 1) {
+                    $lowerName = strtolower($name);
+                    $cssFunction = $this->cssValidArg(
+                        [Type::T_FUNCTION_CALL, $lowerName, $argValues],
+                        ['min', 'max', 'calc', 'env', 'var']
+                    );
+                    if ($cssFunction !== false) {
+                        return $cssFunction;
+                    }
+                }
+
+                if ($fastSpec !== null) {
+                    $argCount = \count($argValues);
+                    list($totalArgs, $requiredArgs, $defaults, $hasRest) = $fastSpec;
+
+                    if ($argCount >= $requiredArgs && ($hasRest || $argCount <= $totalArgs)) {
+                        $isSimple = true;
+                        $sorted = [];
+                        $isIf = ($libName === 'libIf');
+
+                        if ($hasRest && $argCount > $totalArgs) {
+                            for ($i = 0; $i < $totalArgs; $i++) {
+                                $arg = $argValues[$i];
+                                if (!empty($arg[0]) || !empty($arg[2]) || $arg === static::$null) {
+                                    $isSimple = false;
+                                    break;
+                                }
+                                $val = $arg[1];
+                                if ($isIf || $val instanceof Number) {
+                                    $sorted[] = $val;
+                                } elseif (!$this->hasUnreducedVars && $val[0] === Type::T_VARIABLE) {
+                                    $vName = $val[1];
+                                    $sorted[] = ($this->storeEnv === null && isset($this->env->store[$vName]))
+                                        ? $this->env->store[$vName]
+                                        : $this->get($vName);
+                                } else {
+                                    $sorted[] = $this->reduce($val, true);
+                                }
+                            }
+
+                            if ($isSimple) {
+                                $rest = [];
+                                for ($i = $totalArgs; $i < $argCount; $i++) {
+                                    $arg = $argValues[$i];
+                                    if (!empty($arg[0]) || !empty($arg[2]) || $arg === static::$null) {
+                                        $isSimple = false;
+                                        break;
+                                    }
+                                    $val = $arg[1];
+                                    if ($isIf || $val instanceof Number) {
+                                        $rest[] = $val;
+                                    } elseif (!$this->hasUnreducedVars && $val[0] === Type::T_VARIABLE) {
+                                        $vName = $val[1];
+                                        $rest[] = ($this->storeEnv === null && isset($this->env->store[$vName]))
+                                            ? $this->env->store[$vName]
+                                            : $this->get($vName);
+                                    } else {
+                                        $rest[] = $this->reduce($val, true);
+                                    }
+                                }
+
+                                if ($isSimple) {
+                                    $sorted[] = [Type::T_LIST, ',', $rest, []];
+                                }
+                            }
+                        } else {
+                            for ($i = 0; $i < $argCount; $i++) {
+                                $arg = $argValues[$i];
+                                if (!empty($arg[0]) || !empty($arg[2]) || $arg === static::$null) {
+                                    $isSimple = false;
+                                    break;
+                                }
+                                $val = $arg[1];
+                                if ($isIf || $val instanceof Number) {
+                                    $sorted[] = $val;
+                                } elseif (!$this->hasUnreducedVars && $val[0] === Type::T_VARIABLE) {
+                                    $vName = $val[1];
+                                    $sorted[] = ($this->storeEnv === null && isset($this->env->store[$vName]))
+                                        ? $this->env->store[$vName]
+                                        : $this->get($vName);
+                                } else {
+                                    $sorted[] = $this->reduce($val, true);
+                                }
+                            }
+
+                            if ($isSimple) {
+                                for ($i = $argCount; $i < $totalArgs; $i++) {
+                                    $def = $defaults[$i];
+                                    $sorted[] = ($def === null || $isIf) ? $def : ($def instanceof Number ? $def : $this->reduce($def, true));
+                                }
+
+                                if ($hasRest) {
+                                    $sorted[] = self::$emptyRestArgumentList;
+                                }
+                            }
+                        }
+
+                        if ($isSimple) {
+                            $returnValue = $this->$libName($sorted);
+
+                            if (! isset($returnValue)) {
+                                return $this->fncall([Type::T_FUNCTION, strtolower($name), [Type::T_LIST, ',', []]], $argValues);
+                            }
+
+                            return $returnValue;
+                        }
+                    }
+                }
+
+                $lowerName = strtolower($name);
+                /** @var callable $fnCallable */
+                $fnCallable = [$this, $libName];
+                $returnValue = $this->callNativeFunction($lowerName, $fnCallable, $rawPrototype, $argValues);
+
+                if (! isset($returnValue)) {
+                    return $this->fncall([Type::T_FUNCTION, $lowerName, [Type::T_LIST, ',', []]], $argValues);
+                }
+
+                return $returnValue;
+            }
+
+            if ($meta === false && !isset($this->loadedModules['*'])) {
+                // Plain CSS function (e.g. var(), calc(), linear-gradient())
+                $listArgs = [];
+
+                foreach ((array) $argValues as $arg) {
+                    if (empty($arg[0]) || \count($argValues) === 1) {
+                        $listArgs[] = $this->reduce($this->stringifyFncallArgs($arg[1]));
+                    }
+                }
+
+                return [Type::T_FUNCTION, $name, [Type::T_LIST, ',', $listArgs]];
+            }
+        }
+
         // a string means this is a static hard reference coming from the parsing
         if (is_string($functionReference)) {
             $name = $functionReference;
@@ -3890,7 +5013,7 @@ EOL;
 
                 // special cases of css valid functions min/max
                 $name = strtolower($name);
-                if (\in_array($name, ['min', 'max']) && count($argValues) >= 1) {
+                if (($name === 'min' || $name === 'max') && count($argValues) >= 1) {
                     $cssFunction = $this->cssValidArg(
                         [Type::T_FUNCTION_CALL, $name, $argValues],
                         ['min', 'max', 'calc', 'env', 'var']
@@ -4623,15 +5746,9 @@ EOL;
      */
     protected function opEq($left, $right)
     {
-        if (($lStr = $this->coerceString($left)) && ($rStr = $this->coerceString($right))) {
-            $lStr[1] = '';
-            $rStr[1] = '';
-
-            $left = $this->compileValue($lStr);
-            $right = $this->compileValue($rStr);
-        }
-
-        return $this->toBool($left === $right);
+        return $this->valueToComparisonString($left) === $this->valueToComparisonString($right)
+            ? static::$true
+            : static::$false;
     }
 
     /**
@@ -4644,15 +5761,51 @@ EOL;
      */
     protected function opNeq($left, $right)
     {
-        if (($lStr = $this->coerceString($left)) && ($rStr = $this->coerceString($right))) {
-            $lStr[1] = '';
-            $rStr[1] = '';
+        return $this->valueToComparisonString($left) !== $this->valueToComparisonString($right)
+            ? static::$true
+            : static::$false;
+    }
 
-            $left = $this->compileValue($lStr);
-            $right = $this->compileValue($rStr);
+    /**
+     * Fast equivalent of `compileValue(with_empty_quote(coerceString($value)))`
+     * used by {@see opEq} and {@see opNeq}.
+     *
+     * @param array<mixed>|Number $value
+     *
+     * @return string
+     */
+    private function valueToComparisonString($value)
+    {
+        if ($value instanceof Number) {
+            return $value->output($this);
         }
 
-        return $this->toBool($left !== $right);
+        switch ($value[0]) {
+            case Type::T_STRING:
+                $parts = $value[2];
+                if (\count($parts) === 1 && \is_string($parts[0])) {
+                    return $parts[0];
+                }
+                if ($parts === []) {
+                    return '';
+                }
+                $value[1] = '';
+
+                return $this->compileValue($value);
+
+            case Type::T_KEYWORD:
+                $kw = $value[1];
+                if (strcspn($kw, self::CONTROL_CHARS) === \strlen($kw)) {
+                    return $kw;
+                }
+
+                return $this->escapeNonPrintableChars($kw, true);
+
+            case Type::T_NULL:
+                return 'null';
+        }
+
+        return $this->compileValue($value);
     }
 
     /**
@@ -4761,7 +5914,7 @@ EOL;
     {
         // Fast path: the vast majority of strings contain no control characters
         // (code points < 32), so skip the expensive multi-needle str_replace.
-        if (strcspn($string, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f") === \strlen($string)) {
+        if (strcspn($string, self::CONTROL_CHARS) === \strlen($string)) {
             return $string;
         }
 
@@ -4820,15 +5973,39 @@ EOL;
      */
     public function compileValue($value, $quote = true)
     {
-        $value = $this->reduce($value);
-
         if ($value instanceof Number) {
             return $value->output($this);
         }
 
         switch ($value[0]) {
             case Type::T_KEYWORD:
-                return $this->escapeNonPrintableChars($value[1], true);
+                $kw = $value[1];
+                if (strcspn($kw, self::CONTROL_CHARS) === \strlen($kw)) {
+                    return $kw;
+                }
+
+                return $this->escapeNonPrintableChars($kw, true);
+
+            case Type::T_COLOR:
+            case Type::T_NULL:
+                break;
+
+            default:
+                $value = $this->reduce($value);
+
+                if ($value instanceof Number) {
+                    return $value->output($this);
+                }
+        }
+
+        switch ($value[0]) {
+            case Type::T_KEYWORD:
+                $kw = $value[1];
+                if (strcspn($kw, self::CONTROL_CHARS) === \strlen($kw)) {
+                    return $kw;
+                }
+
+                return $this->escapeNonPrintableChars($kw, true);
 
             case Type::T_COLOR:
                 // [1] - red component (either number for a %)
@@ -4960,24 +6137,26 @@ EOL;
                 foreach ($items as $item) {
                     if (\is_null($same_string_quote)) {
                         $same_string_quote = false;
-                        if ($item[0] === Type::T_STRING) {
+                        if (!($item instanceof Number) && $item[0] === Type::T_STRING) {
                             $same_string_quote = $item[1];
                             foreach ($items as $ii) {
-                                if ($ii[0] !== Type::T_STRING) {
+                                if ($ii instanceof Number || $ii[0] !== Type::T_STRING) {
                                     $same_string_quote = false;
                                     break;
                                 }
                             }
                         }
                     }
-                    if ($item[0] === Type::T_NULL) {
-                        continue;
-                    }
-                    if ($same_string_quote === '"' && $item[0] === Type::T_STRING && $item[1]) {
-                        $item[1] = $same_string_quote;
+                    if (!($item instanceof Number)) {
+                        if ($item[0] === Type::T_NULL) {
+                            continue;
+                        }
+                        if ($same_string_quote === '"' && $item[0] === Type::T_STRING && $item[1]) {
+                            $item[1] = $same_string_quote;
+                        }
                     }
 
-                    $compiled = $this->compileValue($item, $quote);
+                    $compiled = $item instanceof Number ? $item->output($this) : $this->compileValue($item, $quote);
 
                     if ($prefix_value && \strlen($compiled)) {
                         $compiled = $prefix_value . $compiled;
@@ -5158,11 +6337,24 @@ EOL;
      */
     protected function compileStringContent($string, $quote = true)
     {
+        $items = $string[2];
+        $count = \count($items);
+
+        if ($count === 1 && \is_string($items[0])) {
+            return $items[0];
+        }
+
+        if ($count === 0) {
+            return '';
+        }
+
         $parts = [];
 
-        foreach ($string[2] as $part) {
-            if (\is_array($part) || $part instanceof Number) {
+        foreach ($items as $part) {
+            if (\is_array($part)) {
                 $parts[] = $this->compileValue($part, $quote);
+            } elseif ($part instanceof Number) {
+                $parts[] = $part->output($this);
             } else {
                 $parts[] = $part;
             }
@@ -5183,7 +6375,7 @@ EOL;
         $items = $list[2];
 
         foreach ($items as $i => $item) {
-            if ($item[0] === Type::T_INTERPOLATE) {
+            if (!($item instanceof Number) && $item[0] === Type::T_INTERPOLATE) {
                 $before = [Type::T_LIST, $list[1], \array_slice($items, 0, $i)];
                 $after  = [Type::T_LIST, $list[1], \array_slice($items, $i + 1)];
 
@@ -5453,8 +6645,30 @@ EOL;
      */
     protected function backPropagateEnv($store, $excludedVars = null)
     {
+        if (empty($excludedVars)) {
+            foreach ($store as $key => $value) {
+                $this->set($key, $value, true);
+            }
+
+            return;
+        }
+
+        if (\count($excludedVars) === 1) {
+            $excluded = reset($excludedVars);
+
+            foreach ($store as $key => $value) {
+                if ($key != $excluded) {
+                    $this->set($key, $value, true);
+                }
+            }
+
+            return;
+        }
+
+        $excludedSet = array_flip($excludedVars);
+
         foreach ($store as $key => $value) {
-            if (empty($excludedVars) || ! \in_array($key, $excludedVars)) {
+            if (!isset($excludedSet[$key])) {
                 $this->set($key, $value, true);
             }
         }
@@ -5483,6 +6697,31 @@ EOL;
      */
     protected function set($name, $value, $shadow = false, ?Environment $env = null, $valueUnreduced = null)
     {
+        if ($this->isBaseCompiler) {
+            static $normCache = [];
+            if (isset($normCache[$name])) {
+                $name = $normCache[$name];
+            } else {
+                $name = $normCache[$name] = strpos($name, '-') !== false ? str_replace('-', '_', $name) : $name;
+            }
+
+            if (! isset($env)) {
+                $env = isset($this->storeEnv) ? $this->storeEnv : $this->env;
+            }
+
+            if ($shadow) {
+                $env->store[$name] = $value;
+
+                if ($valueUnreduced) {
+                    $env->storeUnreduced[$name] = $valueUnreduced;
+                }
+            } else {
+                $this->setExisting($name, $value, $env, $valueUnreduced);
+            }
+
+            return;
+        }
+
         $name = $this->normalizeName($name);
 
         if (! isset($env)) {
@@ -5592,30 +6831,93 @@ EOL;
      */
     public function get($name, $shouldThrow = true, ?Environment $env = null, $unreduced = false)
     {
+        // Fast path for the 98% case: ordinary (non-namespaced, non-module) variables.
+        static $normalNameCache = [];
+        if (isset($normalNameCache[$name])) {
+            $normalizedName = $normalNameCache[$name];
+            $specialContentKey = $this->specialContentKey;
+
+            if (! isset($env)) {
+                $env = isset($this->storeEnv) ? $this->storeEnv : $this->env;
+            }
+
+            $maxDepth = 10000;
+
+            for (;;) {
+                if ($maxDepth-- <= 0) {
+                    break;
+                }
+
+                if (isset($env->store[$normalizedName])) {
+                    if ($unreduced && isset($env->storeUnreduced[$normalizedName])) {
+                        return $env->storeUnreduced[$normalizedName];
+                    }
+
+                    return $env->store[$normalizedName];
+                }
+
+                if (isset($env->marker)) {
+                    if (! empty($env->store[$specialContentKey])) {
+                        $env = $env->store[$specialContentKey]->scope;
+                        continue;
+                    }
+
+                    $env = ! empty($env->declarationScopeParent) ? $env->declarationScopeParent : $this->rootEnv;
+                    continue;
+                }
+
+                if (isset($env->parentStore)) {
+                    $env = $env->parentStore;
+                } elseif (isset($env->parent)) {
+                    $env = $env->parent;
+                } else {
+                    break;
+                }
+            }
+
+            // Variables brought into the global scope through `@use "..." as *`.
+            if ($this->loadedModules !== [] && isset($this->loadedModules['*']) && $this->loadedModules['*'] === 'math') {
+                $variables = MathModule::getVariables();
+                $member = str_replace('_', '-', $name);
+
+                if (isset($variables[$member])) {
+                    return $variables[$member];
+                }
+            }
+
+            if ($shouldThrow) {
+                throw $this->error("Undefined variable \$$name" . ($maxDepth <= 0 ? ' (infinite recursion)' : ''));
+            }
+
+            return null;
+        }
+
         // Variable names repeat heavily (hundreds of lookups per name in a large
         // stylesheet) while the distinct set is tiny. Decode the raw name once
         // (module-variable flag, normalized form, namespace flag) and memoize it
         // so each lookup avoids the repeated strpos()/str_replace()/char checks.
-        static $nameCache = [];
-        if (isset($nameCache[$name])) {
-            list($isModuleVariable, $normalizedName, $hasNamespace) = $nameCache[$name];
+        static $specialNameCache = [];
+        if (isset($specialNameCache[$name])) {
+            list($isModuleVariable, $normalizedName, $hasNamespace) = $specialNameCache[$name];
         } else {
             $firstChar = isset($name[0]) ? $name[0] : '';
             $hasNamespace = $firstChar === '^' || $firstChar === '@' || $firstChar === '%';
             // Namespaced module variable, e.g. `math.$pi` (parsed as `math.pi`).
-            $isModuleVariable = !$hasNamespace && is_string($name) && strpos($name, '.') !== false;
+            $isModuleVariable = !$hasNamespace && \is_string($name) && strpos($name, '.') !== false;
             $normalizedName = strpos($name, '-') !== false ? str_replace('-', '_', $name) : $name;
-            $nameCache[$name] = [$isModuleVariable, $normalizedName, $hasNamespace];
+
+            if (!$hasNamespace && !$isModuleVariable) {
+                $normalNameCache[$name] = $normalizedName;
+            } else {
+                $specialNameCache[$name] = [$isModuleVariable, $normalizedName, $hasNamespace];
+            }
         }
 
         if ($isModuleVariable) {
             return $this->getModuleVariable($name, $shouldThrow);
         }
 
-        static $specialContentKey;
-        if ($specialContentKey === null) {
-            $specialContentKey = static::$namespaces['special'] . 'content';
-        }
+        $specialContentKey = $this->specialContentKey;
 
         if (! isset($env)) {
             $env = isset($this->storeEnv) ? $this->storeEnv : $this->env;
@@ -5660,7 +6962,7 @@ EOL;
         }
 
         // Variables brought into the global scope through `@use "..." as *`.
-        if (isset($this->loadedModules['*']) && $this->loadedModules['*'] === 'math') {
+        if ($this->loadedModules !== [] && isset($this->loadedModules['*']) && $this->loadedModules['*'] === 'math') {
             $variables = MathModule::getVariables();
             $member = str_replace('_', '-', $name);
 
@@ -6654,10 +7956,10 @@ EOL;
     /**
      * Call built-in and registered (PHP) functions
      *
-     * @param string $name
-     * @param callable $function
-     * @param array  $prototype
-     * @param array  $args
+     * @param string      $name
+     * @param callable    $function
+     * @param array|null  $prototype
+     * @param array       $args
      *
      * @return array|Number|null
      */
@@ -6719,15 +8021,119 @@ EOL;
      */
     public static function normalizeNativeFunctionName($name)
     {
-        $name = str_replace("-", "_", $name);
+        static $cache = [];
+
+        if (isset($cache[$name])) {
+            return $cache[$name];
+        }
+
+        $normalized = str_replace('-', '_', $name);
         $libName = 'lib' . preg_replace_callback(
             '/_(.)/',
-            function ($m) {
+            static function ($m) {
                 return ucfirst($m[1]);
             },
-            ucfirst($name)
+            ucfirst($normalized)
         );
-        return $libName;
+
+        return $cache[$name] = $libName;
+    }
+
+    /**
+     * Resolve and cache metadata for a built-in `lib*` function on the base Compiler.
+     *
+     * @param string $normalizedName
+     *
+     * @return array{0: string, 1: array<mixed>, 2: non-empty-list<array{arguments: list<array{0: string, 1: string, 2: array<mixed>|Number|null}>, rest_argument: string|null}>, 3: array{0: int, 1: int, 2: list<array<mixed>|Number|null>, 3: bool}|null, 4: bool, 5: bool}|'nonstandard'|false
+     */
+    private function getBuiltinMeta($normalizedName)
+    {
+        if (\array_key_exists($normalizedName, self::$builtinMetaCache)) {
+            return self::$builtinMetaCache[$normalizedName];
+        }
+
+        $lowercasedName = strtolower($normalizedName);
+        $lookupName = ($lowercasedName === 'min' || $lowercasedName === 'max' || $lowercasedName === 'rgb' || $lowercasedName === 'rgba' || $lowercasedName === 'hsl' || $lowercasedName === 'hsla')
+            ? $lowercasedName
+            : $normalizedName;
+
+        $libName = self::normalizeNativeFunctionName($lookupName);
+
+        if (!method_exists($this, $libName)) {
+            return self::$builtinMetaCache[$normalizedName] = false;
+        }
+
+        $prototype = isset(static::$$libName) ? static::$$libName : null;
+
+        if ($prototype === null || $lowercasedName !== $lookupName) {
+            return self::$builtinMetaCache[$normalizedName] = 'nonstandard';
+        }
+
+        $prototypes = \is_array(reset($prototype)) ? $prototype : [$prototype];
+        $parsedPrototypes = [];
+        foreach ($prototypes as $p) {
+            $parsedPrototypes[] = $this->parseFunctionPrototype($p);
+        }
+        assert(!empty($parsedPrototypes));
+
+        static $kwargsFunctions = [
+            'libRgb' => true,
+            'libRgba' => true,
+            'libHsl' => true,
+            'libHsla' => true,
+            'libHwb' => true,
+            'libWhiteness' => true,
+            'libBlackness' => true,
+        ];
+        static $colorFunctions = [
+            'libRgb' => true,
+            'libRgba' => true,
+            'libHsl' => true,
+            'libHsla' => true,
+        ];
+
+        $needsKwargs = isset($kwargsFunctions[$libName]);
+        $isColorFn = isset($colorFunctions[$libName]);
+        $isMinMax = ($lowercasedName === 'min' || $lowercasedName === 'max');
+
+        $fastSpec = null;
+        if (!$needsKwargs && !$isColorFn && \count($parsedPrototypes) === 1) {
+            $proto = $parsedPrototypes[0];
+            $args = $proto['arguments'];
+            $totalArgs = \count($args);
+            $requiredArgs = 0;
+            $defaults = [];
+            $seenOptional = false;
+            $validFast = true;
+
+            foreach ($args as $argSpec) {
+                $def = $argSpec[2];
+                if ($def === null) {
+                    if ($seenOptional) {
+                        $validFast = false;
+                        break;
+                    }
+                    $requiredArgs++;
+                    $defaults[] = null;
+                } else {
+                    $seenOptional = true;
+                    $defaults[] = ($def === [Type::T_KEYWORD, 'null']) ? null : $def;
+                }
+            }
+
+            if ($validFast) {
+                $fastSpec = [$totalArgs, $requiredArgs, $defaults, $proto['rest_argument'] !== null];
+            }
+        }
+
+        return self::$builtinMetaCache[$normalizedName] = [
+            $libName,
+            $prototype,
+            $parsedPrototypes,
+            $fastSpec,
+            $isColorFn,
+            $isMinMax,
+        ];
     }
 
     /**
@@ -6805,9 +8211,7 @@ EOL;
             $parsedPrototypes = array_map([$this, 'parseFunctionPrototype'], $prototypes);
         }
         assert(!empty($parsedPrototypes));
-        $matchedPrototype = $this->selectFunctionPrototype($parsedPrototypes, \count($positionalArgs), $names);
-
-        $this->verifyPrototype($matchedPrototype, \count($positionalArgs), $names, $hasSplat);
+        $matchedPrototype = $this->selectAndVerifyPrototype($parsedPrototypes, \count($positionalArgs), $names, $hasSplat);
 
         $vars = $this->applyArgumentsToDeclaration($matchedPrototype, $positionalArgs, $namedArgs, $separator);
 
@@ -6927,13 +8331,25 @@ EOL;
      * @phpstan-param non-empty-array<array{arguments: list<array{0: string, 1: string, 2: array|Number|null}>, rest_argument: string|null}> $prototypes
      * @phpstan-return array{arguments: list<array{0: string, 1: string, 2: array|Number|null}>, rest_argument: string|null}
      */
-    private function selectFunctionPrototype(array $prototypes, $positional, array $names)
+    /**
+     * Selects the matching prototype and verifies it only when no exact match
+     * was found (because {@see checkPrototypeMatches} already enforces the exact
+     * same validity rules as {@see verifyPrototype}).
+     *
+     * @param array[]               $prototypes
+     * @param int                   $positional
+     * @param array<string, string> $names
+     * @param bool                  $hasSplat
+     *
+     * @phpstan-param non-empty-array<array{arguments: list<array{0: string, 1: string, 2: array<mixed>|Number|null}>, rest_argument: string|null}> $prototypes
+     * @phpstan-return array{arguments: list<array{0: string, 1: string, 2: array<mixed>|Number|null}>, rest_argument: string|null}
+     */
+    private function selectAndVerifyPrototype(array $prototypes, $positional, array $names, $hasSplat)
     {
         $fuzzyMatch = null;
         $minMismatchDistance = null;
 
         foreach ($prototypes as $prototype) {
-            // Ideally, find an exact match.
             if ($this->checkPrototypeMatches($prototype, $positional, $names)) {
                 return $prototype;
             }
@@ -6945,8 +8361,6 @@ EOL;
                     continue;
                 }
 
-                // If two overloads have the same mismatch distance, favor the overload
-                // that has more arguments.
                 if (abs($mismatchDistance) === abs($minMismatchDistance) && $mismatchDistance < 0) {
                     continue;
                 }
@@ -6955,6 +8369,9 @@ EOL;
             $minMismatchDistance = $mismatchDistance;
             $fuzzyMatch = $prototype;
         }
+
+        assert($fuzzyMatch !== null);
+        $this->verifyPrototype($fuzzyMatch, $positional, $names, $hasSplat);
 
         return $fuzzyMatch;
     }
@@ -7118,7 +8535,7 @@ EOL;
                     throw new SassScriptException(sprintf('Duplicate named argument $%s.', $arg[0][1]));
                 }
 
-                $keywordArgs[$name] = $this->maybeReduce($reduce, $arg[1]);
+                $keywordArgs[$name] = $reduce ? ($arg[1] instanceof Number ? $arg[1] : $this->reduce($arg[1], true)) : $arg[1];
                 $names[$name] = $name;
             } elseif (! empty($arg[2])) {
                 // $arg[2] means a var followed by ... in the arg ($list... )
@@ -7131,7 +8548,7 @@ EOL;
                             $splatSeparator = $val[1];
                         }
 
-                        $positionalArgs[] = $this->maybeReduce($reduce, $item);
+                        $positionalArgs[] = $reduce ? ($item instanceof Number ? $item : $this->reduce($item, true)) : $item;
                     }
 
                     if (isset($val[3]) && \is_array($val[3])) {
@@ -7144,7 +8561,7 @@ EOL;
                                 throw new SassScriptException(sprintf('Duplicate named argument $%s.', $name));
                             }
 
-                            $keywordArgs[$normalizedName] = $this->maybeReduce($reduce, $item);
+                            $keywordArgs[$normalizedName] = $reduce ? ($item instanceof Number ? $item : $this->reduce($item, true)) : $item;
                             $names[$normalizedName] = $normalizedName;
                             $hasKeywordArgument = true;
                         }
@@ -7161,7 +8578,7 @@ EOL;
                                 throw new SassScriptException(sprintf('Duplicate named argument $%s.', $name));
                             }
 
-                            $keywordArgs[$normalizedName] = $this->maybeReduce($reduce, $item);
+                            $keywordArgs[$normalizedName] = $reduce ? ($item instanceof Number ? $item : $this->reduce($item, true)) : $item;
                             $names[$normalizedName] = $normalizedName;
                             $hasKeywordArgument = true;
                         } else {
@@ -7169,35 +8586,20 @@ EOL;
                                 $splatSeparator = $val[1];
                             }
 
-                            $positionalArgs[] = $this->maybeReduce($reduce, $item);
+                            $positionalArgs[] = $reduce ? ($item instanceof Number ? $item : $this->reduce($item, true)) : $item;
                         }
                     }
                 } elseif ($val[0] !== Type::T_NULL) { // values other than null are treated a single-element lists, while null is the empty list
-                    $positionalArgs[] = $this->maybeReduce($reduce, $val);
+                    $positionalArgs[] = $reduce ? ($val instanceof Number ? $val : $this->reduce($val, true)) : $val;
                 }
             } elseif ($hasKeywordArgument) {
                 throw new SassScriptException('Positional arguments must come before keyword arguments.');
             } else {
-                $positionalArgs[] = $this->maybeReduce($reduce, $arg[1]);
+                $positionalArgs[] = $reduce ? ($arg[1] instanceof Number ? $arg[1] : $this->reduce($arg[1], true)) : $arg[1];
             }
         }
 
         return [$positionalArgs, $keywordArgs, $names, $splatSeparator, $hasSplat];
-    }
-
-    /**
-     * @param bool         $reduce
-     * @param array|Number $value
-     *
-     * @return array|Number
-     */
-    private function maybeReduce($reduce, $value)
-    {
-        if ($reduce) {
-            return $this->reduce($value, true);
-        }
-
-        return $value;
     }
 
     /**
@@ -7216,11 +8618,63 @@ EOL;
      */
     protected function applyArguments($argDef, $argValues, $storeInEnv = true, $reduce = true)
     {
-        $output = [];
-
         if (\is_null($argValues)) {
             $argValues = [];
         }
+
+        // Fast path for the common case: positional-only invocation stored directly
+        // in the current function/mixin environment with no variadic parameter.
+        if ($this->isBaseCompiler && $storeInEnv && $reduce) {
+            $defCount = \count($argDef);
+            $valCount = \count($argValues);
+
+            if ($valCount <= $defCount) {
+                $isSimple = true;
+
+                for ($i = 0; $i < $defCount; $i++) {
+                    if ($argDef[$i][2] || ($i >= $valCount && empty($argDef[$i][1]))) {
+                        $isSimple = false;
+                        break;
+                    }
+                }
+
+                if ($isSimple) {
+                    for ($i = 0; $i < $valCount; $i++) {
+                        $arg = $argValues[$i];
+                        if (!empty($arg[0]) || !empty($arg[2]) || $arg === static::$null) {
+                            $isSimple = false;
+                            break;
+                        }
+                    }
+                }
+
+                if ($isSimple) {
+                    // Evaluate all passed arguments before mutating the target env
+                    // so sibling argument expressions cannot see each other.
+                    $evaluated = [];
+                    for ($i = 0; $i < $valCount; $i++) {
+                        $val = $argValues[$i][1];
+                        $evaluated[] = $val instanceof Number ? $val : $this->reduce($val, true);
+                    }
+
+                    $storeEnv = isset($this->storeEnv) ? $this->storeEnv : $this->env;
+
+                    for ($i = 0; $i < $valCount; $i++) {
+                        $storeEnv->store[$this->normalizeName($argDef[$i][0])] = $evaluated[$i];
+                    }
+
+                    for ($i = $valCount; $i < $defCount; $i++) {
+                        $default = $argDef[$i][1];
+                        assert($default !== null);
+                        $storeEnv->store[$this->normalizeName($argDef[$i][0])] = $default instanceof Number ? $default : $this->reduce($default, true);
+                    }
+
+                    return [];
+                }
+            }
+        }
+
+        $output = [];
 
         if ($storeInEnv) {
             $storeEnv = $this->getStoreEnv();
@@ -7260,9 +8714,9 @@ EOL;
             $val = $vars[$normalizedName];
 
             if ($storeInEnv) {
-                $this->set($name, $this->reduce($val, true), true, $env);
+                $this->set($name, $reduce ? $val : $this->reduce($val, true), true, $env);
             } else {
-                $output[$name] = ($reduce ? $this->reduce($val, true) : $val);
+                $output[$name] = $val;
             }
         }
 
@@ -7272,9 +8726,9 @@ EOL;
             $val = $vars[$prototype['rest_argument']];
 
             if ($storeInEnv) {
-                $this->set($name, $this->reduce($val, true), true, $env);
+                $this->set($name, $reduce ? $val : $this->reduce($val, true), true, $env);
             } else {
-                $output[$name] = ($reduce ? $this->reduce($val, true) : $val);
+                $output[$name] = $val;
             }
         }
 
@@ -7504,19 +8958,16 @@ EOL;
      */
     protected function coerceForExpression($value)
     {
-        // Only colors, color-like lists and keywords can ever coerce to a color.
-        // Skipping the call for everything else avoids a hot function frame in reduce().
-        if ($value instanceof Number) {
+        // Only colors and keywords can ever coerce to a color when $inRGBFunction is false.
+        // Skipping everything else avoids a hot function frame in reduce().
+        if ($value instanceof Number || $value === static::$true || $value === static::$false) {
             return $value;
         }
 
-        switch ($value[0]) {
-            case Type::T_COLOR:
-            case Type::T_LIST:
-            case Type::T_KEYWORD:
-                if ($color = $this->coerceColor($value)) {
-                    return $color;
-                }
+        if ($value[0] === Type::T_COLOR || $value[0] === Type::T_KEYWORD) {
+            if ($color = $this->coerceColor($value)) {
+                return $color;
+            }
         }
 
         return $value;
@@ -7532,7 +8983,7 @@ EOL;
      */
     protected function coerceColor($value, $inRGBFunction = false)
     {
-        if ($value instanceof Number) {
+        if ($value instanceof Number || $value === static::$true || $value === static::$false) {
             return null;
         }
 
@@ -7714,7 +9165,7 @@ EOL;
      */
     protected function coerceString($value)
     {
-        if ($value[0] === Type::T_STRING) {
+        if (!($value instanceof Number) && $value[0] === Type::T_STRING) {
             assert(\is_array($value));
 
             return $value;
@@ -7742,12 +9193,17 @@ EOL;
      */
     public function assertString($value, $varName = null)
     {
+        if ($value instanceof Number) {
+            $compiled = $value->output($this);
+            throw SassScriptException::forArgument("$compiled is not a string.", $varName);
+        }
+
         // case of url(...) parsed a a function
         if ($value[0] === Type::T_FUNCTION) {
             $value = $this->coerceString($value);
         }
 
-        if (! \in_array($value[0], [Type::T_STRING, Type::T_KEYWORD])) {
+        if ($value[0] !== Type::T_STRING && $value[0] !== Type::T_KEYWORD) {
             $value = $this->compileValue($value);
             throw SassScriptException::forArgument("$value is not a string.", $varName);
         }
@@ -8212,11 +9668,12 @@ EOL;
     {
         list($cond, $t, $f) = $args;
 
-        if (! $this->isTruthy($this->reduce($cond, true))) {
-            return $this->reduce($f, true);
+        $condVal = $cond instanceof Number ? $cond : $this->reduce($cond, true);
+        if ($condVal === static::$false || $condVal === static::$null) {
+            return $f instanceof Number ? $f : $this->reduce($f, true);
         }
 
-        return $this->reduce($t, true);
+        return $t instanceof Number ? $t : $this->reduce($t, true);
     }
 
     protected static $libIndex = ['list', 'value'];
@@ -9129,9 +10586,16 @@ will be an error in future versions of Sass.\n         on line $line of $fname";
     protected static $libAbs = ['number'];
     protected function libAbs($args)
     {
-        $num = $this->assertNumber($args[0], 'number');
+        $num = $args[0] instanceof Number ? $args[0] : $this->assertNumber($args[0], 'number');
 
-        return new Number(abs($num->getDimension()), $num->getNumeratorUnits(), $num->getDenominatorUnits());
+        if ($num->dimension > 0 || $num->dimension === 0) {
+            return $num;
+        }
+
+        $n = clone $num;
+        $n->dimension = abs($num->dimension);
+
+        return $n;
     }
 
     protected static $libMin = ['numbers...'];
@@ -9252,10 +10716,12 @@ will be an error in future versions of Sass.\n         on line $line of $fname";
     protected function libMapGet($args)
     {
         $map = $this->assertMap($args[0], 'map');
-        if (!isset($args[2])) {
-            // BC layer for usages of the function from PHP code rather than from the Sass function
-            $args[2] = self::$emptyArgumentList;
+        if (!isset($args[2]) || $args[2][2] === []) {
+            $value = $this->mapGet($map, $args[1]);
+
+            return $value !== null ? $value : static::$null;
         }
+
         $keys = array_merge([$args[1]], $args[2][2]);
         $value = static::$null;
 
@@ -9305,15 +10771,100 @@ will be an error in future versions of Sass.\n         on line $line of $fname";
      */
     private function mapGetEntryIndex(array $map, $key)
     {
-        $key = $this->compileStringContent($this->coerceString($key));
+        $keyStr = $this->stringifyMapKey($key);
+        $hasBackslash = strpos($keyStr, '\\') !== false;
+        $mapKeys = $map[1];
 
-        for ($i = \count($map[1]) - 1; $i >= 0; $i--) {
-            if ($key === $this->compileStringContent($this->coerceString($map[1][$i]))) {
+        for ($i = \count($mapKeys) - 1; $i >= 0; $i--) {
+            $k = $mapKeys[$i];
+
+            if (\is_array($k)) {
+                $type = $k[0];
+                if ($type === Type::T_STRING) {
+                    $parts = $k[2];
+                    if (\count($parts) === 1 && \is_string($parts[0])) {
+                        if ($keyStr === $parts[0]) {
+                            return $i;
+                        }
+                        continue;
+                    }
+                    if ($parts === []) {
+                        if ($keyStr === '') {
+                            return $i;
+                        }
+                        continue;
+                    }
+                } elseif ($type === Type::T_KEYWORD) {
+                    $kw = $k[1];
+                    if (!$hasBackslash) {
+                        // escapeNonPrintableChars() always introduces a backslash if
+                        // any control character is present, so a key with control chars
+                        // can never equal a $keyStr that contains no backslash.
+                        if ($keyStr === $kw && strcspn($kw, self::CONTROL_CHARS) === \strlen($kw)) {
+                            return $i;
+                        }
+                        continue;
+                    }
+
+                    if ($keyStr === $this->escapeNonPrintableChars($kw, true)) {
+                        return $i;
+                    }
+                    continue;
+                } elseif ($type === Type::T_NULL) {
+                    if ($keyStr === 'null') {
+                        return $i;
+                    }
+                    continue;
+                }
+            }
+
+            if ($keyStr === $this->compileStringContent($this->coerceString($k))) {
                 return $i;
             }
         }
 
         return null;
+    }
+
+    /**
+     * Fast equivalent of `$this->compileStringContent($this->coerceString($key))`
+     * for Sass map key lookup.
+     *
+     * @param array<mixed>|Number $key
+     *
+     * @return string
+     */
+    private function stringifyMapKey($key)
+    {
+        if ($key instanceof Number) {
+            return $key->output($this);
+        }
+
+        switch ($key[0]) {
+            case Type::T_STRING:
+                $parts = $key[2];
+                if (\count($parts) === 1 && \is_string($parts[0])) {
+                    return $parts[0];
+                }
+                if ($parts === []) {
+                    return '';
+                }
+
+                return $this->compileStringContent($key);
+
+            case Type::T_KEYWORD:
+                $kw = $key[1];
+                if (strcspn($kw, self::CONTROL_CHARS) === \strlen($kw)) {
+                    return $kw;
+                }
+
+                return $this->escapeNonPrintableChars($kw, true);
+
+            case Type::T_NULL:
+                return 'null';
+        }
+
+        return $this->compileStringContent($this->coerceString($key));
     }
 
     protected static $libMapKeys = ['map'];
@@ -9346,15 +10897,14 @@ will be an error in future versions of Sass.\n         on line $line of $fname";
             return $map;
         }
 
-        $keys = [];
-        $keys[] = $this->compileStringContent($this->coerceString($args[1]));
+        $keySet = [$this->stringifyMapKey($args[1]) => true];
 
         foreach ($args[2][2] as $key) {
-            $keys[] = $this->compileStringContent($this->coerceString($key));
+            $keySet[$this->stringifyMapKey($key)] = true;
         }
 
         for ($i = \count($map[1]) - 1; $i >= 0; $i--) {
-            if (in_array($this->compileStringContent($this->coerceString($map[1][$i])), $keys)) {
+            if (isset($keySet[$this->stringifyMapKey($map[1][$i])])) {
                 array_splice($map[1], $i, 1);
                 array_splice($map[2], $i, 1);
             }
@@ -9367,10 +10917,10 @@ will be an error in future versions of Sass.\n         on line $line of $fname";
     protected function libMapHasKey($args)
     {
         $map = $this->assertMap($args[0], 'map');
-        if (!isset($args[2])) {
-            // BC layer for usages of the function from PHP code rather than from the Sass function
-            $args[2] = self::$emptyArgumentList;
+        if (!isset($args[2]) || $args[2][2] === []) {
+            return $this->mapGetEntryIndex($map, $args[1]) !== null ? self::$true : self::$false;
         }
+
         $keys = array_merge([$args[1]], $args[2][2]);
         $lastKey = array_pop($keys);
 
@@ -9394,15 +10944,7 @@ will be an error in future versions of Sass.\n         on line $line of $fname";
      */
     private function mapHasKey(array $map, $keyValue)
     {
-        $key = $this->compileStringContent($this->coerceString($keyValue));
-
-        for ($i = \count($map[1]) - 1; $i >= 0; $i--) {
-            if ($key === $this->compileStringContent($this->coerceString($map[1][$i]))) {
-                return true;
-            }
-        }
-
-        return false;
+        return $this->mapGetEntryIndex($map, $keyValue) !== null;
     }
 
     protected static $libMapMerge = [
@@ -9754,6 +11296,10 @@ will be an error in future versions of Sass.\n         on line $line of $fname";
      */
     private function getTypeOf($value)
     {
+        if ($value instanceof Number) {
+            return 'number';
+        }
+
         switch ($value[0]) {
             case Type::T_KEYWORD:
                 if ($value === static::$true || $value === static::$false) {
@@ -9785,7 +11331,15 @@ will be an error in future versions of Sass.\n         on line $line of $fname";
     protected static $libUnit = ['number'];
     protected function libUnit($args)
     {
-        $num = $this->assertNumber($args[0], 'number');
+        $num = $args[0] instanceof Number ? $args[0] : $this->assertNumber($args[0], 'number');
+
+        if ($num->isUnitless) {
+            return [Type::T_STRING, '"', ['']];
+        }
+
+        if ($num->denominatorUnits === [] && \count($num->numeratorUnits) === 1) {
+            return [Type::T_STRING, '"', [$num->numeratorUnits[0]]];
+        }
 
         return [Type::T_STRING, '"', [$num->unitStr()]];
     }
@@ -9793,9 +11347,9 @@ will be an error in future versions of Sass.\n         on line $line of $fname";
     protected static $libUnitless = ['number'];
     protected function libUnitless($args)
     {
-        $value = $this->assertNumber($args[0], 'number');
+        $value = $args[0] instanceof Number ? $args[0] : $this->assertNumber($args[0], 'number');
 
-        return $this->toBool($value->unitless());
+        return $value->isUnitless ? static::$true : static::$false;
     }
 
     protected static $libComparable = [

@@ -1135,18 +1135,6 @@ parameters:
 			path: src/Compiler.php
 
 		-
-			rawMessage: 'Method ScssPhp\ScssPhp\Compiler::maybeReduce() has parameter $value with no value type specified in iterable type array.'
-			identifier: missingType.iterableValue
-			count: 1
-			path: src/Compiler.php
-
-		-
-			rawMessage: 'Method ScssPhp\ScssPhp\Compiler::maybeReduce() return type has no value type specified in iterable type array.'
-			identifier: missingType.iterableValue
-			count: 1
-			path: src/Compiler.php
-
-		-
 			rawMessage: 'Method ScssPhp\ScssPhp\Compiler::mergeDirectRelationships() has parameter $selectors1 with no value type specified in iterable type array.'
 			identifier: missingType.iterableValue
 			count: 1
@@ -1532,12 +1520,6 @@ parameters:
 
 		-
 			rawMessage: 'Method ScssPhp\ScssPhp\Compiler::replaceSelfSelector() return type has no value type specified in iterable type array.'
-			identifier: missingType.iterableValue
-			count: 1
-			path: src/Compiler.php
-
-		-
-			rawMessage: 'Method ScssPhp\ScssPhp\Compiler::selectFunctionPrototype() return type has no value type specified in iterable type array.'
 			identifier: missingType.iterableValue
 			count: 1
 			path: src/Compiler.php
