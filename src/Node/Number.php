@@ -81,21 +81,41 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
     ];
 
     /**
+     * @internal
+     *
      * @var int|float
      */
-    private $dimension;
+    public $dimension;
 
     /**
+     * @internal
+     *
      * @var string[]
      * @phpstan-var list<string>
      */
-    private $numeratorUnits;
+    public $numeratorUnits;
 
     /**
+     * @internal
+     *
      * @var string[]
      * @phpstan-var list<string>
      */
-    private $denominatorUnits;
+    public $denominatorUnits;
+
+    /**
+     * @internal
+     *
+     * @var bool
+     */
+    public $isUnitless;
+
+    /**
+     * Clean unitless template cloned by arithmetic fast paths to bypass __construct().
+     *
+     * @var self|null
+     */
+    private static $proto = null;
 
     /**
      * Initialize number
@@ -109,17 +129,22 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
      */
     public function __construct($dimension, $numeratorUnits, array $denominatorUnits = [])
     {
-        if (is_string($numeratorUnits)) {
-            $numeratorUnits = $numeratorUnits ? [$numeratorUnits] : [];
-        } elseif (isset($numeratorUnits['numerator_units'], $numeratorUnits['denominator_units'])) {
-            // TODO get rid of this once `$number[2]` is not used anymore
-            $denominatorUnits = $numeratorUnits['denominator_units'];
-            $numeratorUnits = $numeratorUnits['numerator_units'];
+        if ($numeratorUnits === []) {
+            // unitless fast path
+        } elseif (\is_array($numeratorUnits)) {
+            if (!isset($numeratorUnits[0]) && isset($numeratorUnits['numerator_units'], $numeratorUnits['denominator_units'])) {
+                // TODO get rid of this once `$number[2]` is not used anymore
+                $denominatorUnits = $numeratorUnits['denominator_units'];
+                $numeratorUnits = $numeratorUnits['numerator_units'];
+            }
+        } elseif (\is_string($numeratorUnits)) {
+            $numeratorUnits = $numeratorUnits !== '' ? [$numeratorUnits] : [];
         }
 
         $this->dimension = $dimension;
         $this->numeratorUnits = $numeratorUnits;
         $this->denominatorUnits = $denominatorUnits;
+        $this->isUnitless = ($numeratorUnits === [] && $denominatorUnits === []);
     }
 
     /**
@@ -234,7 +259,7 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
      */
     public function unitless()
     {
-        return $this->numeratorUnits === [] && $this->denominatorUnits === [];
+        return $this->isUnitless;
     }
 
     /**
@@ -244,7 +269,7 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
      */
     public function hasUnits()
     {
-        return !$this->unitless();
+        return !$this->isUnitless;
     }
 
     /**
@@ -266,8 +291,14 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
      */
     public function unitStr()
     {
-        if ($this->unitless()) {
-            return '';
+        if ($this->denominatorUnits === []) {
+            if ($this->numeratorUnits === []) {
+                return '';
+            }
+
+            if (\count($this->numeratorUnits) === 1) {
+                return $this->numeratorUnits[0];
+            }
         }
 
         return self::getUnitString($this->numeratorUnits, $this->denominatorUnits);
@@ -410,17 +441,15 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
      */
     public function lessThan(Number $other)
     {
-        if ($this->numeratorUnits === $other->numeratorUnits && $this->denominatorUnits === $other->denominatorUnits) {
+        if (
+            $this->isUnitless
+            || $other->isUnitless
+            || ($this->numeratorUnits === $other->numeratorUnits && $this->denominatorUnits === $other->denominatorUnits)
+        ) {
             return $this->dimension < $other->dimension;
         }
 
-        /** @var callable(int|float, int|float): bool $op */
-        static $op;
-        $op ??= static function ($num1, $num2) {
-            return $num1 < $num2;
-        };
-
-        return $this->coerceUnits($other, $op);
+        return $this->dimension < $other->valueInUnits($this->numeratorUnits, $this->denominatorUnits);
     }
 
     /**
@@ -430,17 +459,15 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
      */
     public function lessThanOrEqual(Number $other)
     {
-        if ($this->numeratorUnits === $other->numeratorUnits && $this->denominatorUnits === $other->denominatorUnits) {
+        if (
+            $this->isUnitless
+            || $other->isUnitless
+            || ($this->numeratorUnits === $other->numeratorUnits && $this->denominatorUnits === $other->denominatorUnits)
+        ) {
             return $this->dimension <= $other->dimension;
         }
 
-        /** @var callable(int|float, int|float): bool $op */
-        static $op;
-        $op ??= static function ($num1, $num2) {
-            return $num1 <= $num2;
-        };
-
-        return $this->coerceUnits($other, $op);
+        return $this->dimension <= $other->valueInUnits($this->numeratorUnits, $this->denominatorUnits);
     }
 
     /**
@@ -450,17 +477,15 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
      */
     public function greaterThan(Number $other)
     {
-        if ($this->numeratorUnits === $other->numeratorUnits && $this->denominatorUnits === $other->denominatorUnits) {
+        if (
+            $this->isUnitless
+            || $other->isUnitless
+            || ($this->numeratorUnits === $other->numeratorUnits && $this->denominatorUnits === $other->denominatorUnits)
+        ) {
             return $this->dimension > $other->dimension;
         }
 
-        /** @var callable(int|float, int|float): bool $op */
-        static $op;
-        $op ??= static function ($num1, $num2) {
-            return $num1 > $num2;
-        };
-
-        return $this->coerceUnits($other, $op);
+        return $this->dimension > $other->valueInUnits($this->numeratorUnits, $this->denominatorUnits);
     }
 
     /**
@@ -470,17 +495,15 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
      */
     public function greaterThanOrEqual(Number $other)
     {
-        if ($this->numeratorUnits === $other->numeratorUnits && $this->denominatorUnits === $other->denominatorUnits) {
+        if (
+            $this->isUnitless
+            || $other->isUnitless
+            || ($this->numeratorUnits === $other->numeratorUnits && $this->denominatorUnits === $other->denominatorUnits)
+        ) {
             return $this->dimension >= $other->dimension;
         }
 
-        /** @var callable(int|float, int|float): bool $op */
-        static $op;
-        $op ??= static function ($num1, $num2) {
-            return $num1 >= $num2;
-        };
-
-        return $this->coerceUnits($other, $op);
+        return $this->dimension >= $other->valueInUnits($this->numeratorUnits, $this->denominatorUnits);
     }
 
     /**
@@ -490,12 +513,38 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
      */
     public function plus(Number $other)
     {
-        static $op;
-        $op ??= static function ($num1, $num2) {
-            return $num1 + $num2;
-        };
+        $n = clone (self::$proto ??= new self(0, []));
 
-        return $this->coerceNumber($other, $op);
+        if ($this->isUnitless && $other->isUnitless) {
+            $n->dimension = $this->dimension + $other->dimension;
+
+            return $n;
+        }
+
+        if ($other->isUnitless || ($this->numeratorUnits === $other->numeratorUnits && $this->denominatorUnits === $other->denominatorUnits)) {
+            $n->dimension = $this->dimension + $other->dimension;
+            $n->numeratorUnits = $this->numeratorUnits;
+            $n->denominatorUnits = $this->denominatorUnits;
+            $n->isUnitless = false;
+
+            return $n;
+        }
+
+        if ($this->isUnitless) {
+            $n->dimension = $this->dimension + $other->dimension;
+            $n->numeratorUnits = $other->numeratorUnits;
+            $n->denominatorUnits = $other->denominatorUnits;
+            $n->isUnitless = false;
+
+            return $n;
+        }
+
+        $n->dimension = $this->dimension + $other->valueInUnits($this->numeratorUnits, $this->denominatorUnits);
+        $n->numeratorUnits = $this->numeratorUnits;
+        $n->denominatorUnits = $this->denominatorUnits;
+        $n->isUnitless = false;
+
+        return $n;
     }
 
     /**
@@ -505,12 +554,38 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
      */
     public function minus(Number $other)
     {
-        static $op;
-        $op ??= static function ($num1, $num2) {
-            return $num1 - $num2;
-        };
+        $n = clone (self::$proto ??= new self(0, []));
 
-        return $this->coerceNumber($other, $op);
+        if ($this->isUnitless && $other->isUnitless) {
+            $n->dimension = $this->dimension - $other->dimension;
+
+            return $n;
+        }
+
+        if ($other->isUnitless || ($this->numeratorUnits === $other->numeratorUnits && $this->denominatorUnits === $other->denominatorUnits)) {
+            $n->dimension = $this->dimension - $other->dimension;
+            $n->numeratorUnits = $this->numeratorUnits;
+            $n->denominatorUnits = $this->denominatorUnits;
+            $n->isUnitless = false;
+
+            return $n;
+        }
+
+        if ($this->isUnitless) {
+            $n->dimension = $this->dimension - $other->dimension;
+            $n->numeratorUnits = $other->numeratorUnits;
+            $n->denominatorUnits = $other->denominatorUnits;
+            $n->isUnitless = false;
+
+            return $n;
+        }
+
+        $n->dimension = $this->dimension - $other->valueInUnits($this->numeratorUnits, $this->denominatorUnits);
+        $n->numeratorUnits = $this->numeratorUnits;
+        $n->denominatorUnits = $this->denominatorUnits;
+        $n->isUnitless = false;
+
+        return $n;
     }
 
     /**
@@ -518,7 +593,15 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
      */
     public function unaryMinus()
     {
-        return new Number(-$this->dimension, $this->numeratorUnits, $this->denominatorUnits);
+        $n = clone (self::$proto ??= new self(0, []));
+        $n->dimension = -$this->dimension;
+        if (!$this->isUnitless) {
+            $n->numeratorUnits = $this->numeratorUnits;
+            $n->denominatorUnits = $this->denominatorUnits;
+            $n->isUnitless = false;
+        }
+
+        return $n;
     }
 
     /**
@@ -554,6 +637,26 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
      */
     public function times(Number $other)
     {
+        if ($this->denominatorUnits === [] && $other->denominatorUnits === []) {
+            $n = clone (self::$proto ??= new self(0, []));
+            $n->dimension = $this->dimension * $other->dimension;
+
+            if ($this->isUnitless) {
+                if (!$other->isUnitless) {
+                    $n->numeratorUnits = $other->numeratorUnits;
+                    $n->isUnitless = false;
+                }
+            } elseif ($other->isUnitless) {
+                $n->numeratorUnits = $this->numeratorUnits;
+                $n->isUnitless = false;
+            } else {
+                $n->numeratorUnits = array_merge($this->numeratorUnits, $other->numeratorUnits);
+                $n->isUnitless = false;
+            }
+
+            return $n;
+        }
+
         return $this->multiplyUnits($this->dimension * $other->dimension, $this->numeratorUnits, $this->denominatorUnits, $other->numeratorUnits, $other->denominatorUnits);
     }
 
@@ -576,6 +679,35 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
             $value = $this->dimension / $other->dimension;
         }
 
+        if ($this->denominatorUnits === [] && $other->denominatorUnits === []) {
+            if ($other->isUnitless) {
+                $n = clone (self::$proto ??= new self(0, []));
+                $n->dimension = $value;
+                if (!$this->isUnitless) {
+                    $n->numeratorUnits = $this->numeratorUnits;
+                    $n->isUnitless = false;
+                }
+
+                return $n;
+            }
+
+            if ($this->numeratorUnits === $other->numeratorUnits) {
+                $n = clone (self::$proto ??= new self(0, []));
+                $n->dimension = $value;
+
+                return $n;
+            }
+
+            if ($this->isUnitless) {
+                $n = clone (self::$proto ??= new self(0, []));
+                $n->dimension = $value;
+                $n->denominatorUnits = $other->numeratorUnits;
+                $n->isUnitless = false;
+
+                return $n;
+            }
+        }
+
         return $this->multiplyUnits($value, $this->numeratorUnits, $this->denominatorUnits, $other->denominatorUnits, $other->numeratorUnits);
     }
 
@@ -587,23 +719,21 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
     public function equals(Number $other)
     {
         // Unitless numbers are convertable to unit numbers, but not equal, so we special-case unitless here.
-        if ($this->unitless() !== $other->unitless()) {
+        if ($this->isUnitless !== $other->isUnitless) {
             return false;
         }
 
         // In Sass, neither NaN nor Infinity are equal to themselves, while PHP defines INF==INF
-        if (is_nan($this->dimension) || is_nan($other->dimension) || !is_finite($this->dimension) || !is_finite($other->dimension)) {
+        if (!is_finite($this->dimension) || !is_finite($other->dimension)) {
             return false;
         }
 
-        if ($this->unitless()) {
+        if ($this->isUnitless || ($this->numeratorUnits === $other->numeratorUnits && $this->denominatorUnits === $other->denominatorUnits)) {
             return round($this->dimension, self::PRECISION) == round($other->dimension, self::PRECISION);
         }
 
         try {
-            return $this->coerceUnits($other, function ($num1, $num2) {
-                return round($num1, self::PRECISION) == round($num2, self::PRECISION);
-            });
+            return round($this->dimension, self::PRECISION) == round($other->valueInUnits($this->numeratorUnits, $this->denominatorUnits), self::PRECISION);
         } catch (SassScriptException $e) {
             return false;
         }
@@ -618,6 +748,18 @@ class Number extends Node implements \ArrayAccess, \JsonSerializable
      */
     public function output(?Compiler $compiler = null)
     {
+        if (\is_int($this->dimension) && $this->dimension >= -9007199254740992 && $this->dimension <= 9007199254740992) {
+            if ($compiler) {
+                $unit = $this->unitStr();
+            } elseif (isset($this->numeratorUnits[0])) {
+                $unit = $this->numeratorUnits[0];
+            } else {
+                $unit = '';
+            }
+
+            return $this->dimension . $unit;
+        }
+
         $dimension = round($this->dimension, self::PRECISION);
 
         if (is_nan($dimension)) {

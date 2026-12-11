@@ -1613,8 +1613,38 @@ class Parser
      */
     protected function literal($what, $len, $eatWhitespace = null)
     {
-        if (strcasecmp(substr($this->buffer, $this->count, $len), $what) !== 0) {
-            return false;
+        if ($len > 0) {
+            if (! isset($this->buffer[$this->count])) {
+                return false;
+            }
+
+            $c = $this->buffer[$this->count];
+            $w = $what[0];
+            if ($c !== $w) {
+                $cl = $c | ' ';
+                if ($cl < 'a' || $cl > 'z' || $cl !== ($w | ' ')) {
+                    return false;
+                }
+            }
+
+            if ($len > 1) {
+                if (! isset($this->buffer[$this->count + $len - 1])) {
+                    return false;
+                }
+
+                $c1 = $this->buffer[$this->count + 1];
+                $w1 = $what[1];
+                if ($c1 !== $w1) {
+                    $cl1 = $c1 | ' ';
+                    if ($cl1 < 'a' || $cl1 > 'z' || $cl1 !== ($w1 | ' ')) {
+                        return false;
+                    }
+                }
+
+                if ($len > 2 && substr_compare($this->buffer, $what, $this->count, $len, true) !== 0) {
+                    return false;
+                }
+            }
         }
 
         $this->count += $len;
@@ -1640,6 +1670,21 @@ class Parser
     protected function whitespace()
     {
         $gotWhite = false;
+
+        $span = strspn($this->buffer, " \t\n\r\f", $this->count);
+        if ($span > 0) {
+            $this->count += $span;
+            $gotWhite = true;
+        }
+
+        if (! isset($this->buffer[$this->count])) {
+            return $gotWhite;
+        }
+
+        $c = $this->buffer[$this->count];
+        if ($c !== '/' && $c !== "\v" && (!$this->utf8 || $c < "\x80")) {
+            return $gotWhite;
+        }
 
         while (preg_match(static::$whitePattern, $this->buffer, $m, 0, $this->count)) {
             if (isset($m[1]) && empty($this->commentsSeen[$this->count])) {
@@ -2291,24 +2336,21 @@ class Parser
 
                 $trailing_delim = true;
             } else {
-                assert(\is_array($value) || $value instanceof Number);
                 // if no delim watch that a keyword didn't eat the single/double quote
                 // from the following starting string
-                if ($value[0] === Type::T_KEYWORD) {
-                    assert(\is_array($value));
+                if (!($value instanceof Number) && \is_array($value) && $value[0] === Type::T_KEYWORD) {
                     /** @var string $word */
                     $word = $value[1];
-
-                    $last_char = substr($word, -1);
+                    $wordLen = \strlen($word);
 
                     if (
-                        strlen($word) > 1 &&
-                        in_array($last_char, [ "'", '"']) &&
-                        substr($word, -2, 1) !== '\\'
+                        $wordLen > 1 &&
+                        (($last_char = $word[$wordLen - 1]) === "'" || $last_char === '"') &&
+                        $word[$wordLen - 2] !== '\\'
                     ) {
                         // if there is a non escaped opening quote in the keyword, this seems unlikely a mistake
                         $word = str_replace('\\' . $last_char, '\\\\', $word);
-                        if (strpos($word, $last_char) < strlen($word) - 1) {
+                        if (strpos($word, $last_char) < \strlen($word) - 1) {
                             continue;
                         }
 
@@ -2317,7 +2359,7 @@ class Parser
                         // let's try to rewind to previous char and try a parse
                         $this->count--;
                         // in case the keyword also eat spaces
-                        while (substr($this->buffer, $this->count, 1) !== $last_char) {
+                        while ($this->buffer[$this->count] !== $last_char) {
                             $this->count--;
                         }
 
@@ -2325,14 +2367,14 @@ class Parser
                         $nextValue = null;
                         if ($this->$parseItem($nextValue)) {
                             assert(\is_array($nextValue) || $nextValue instanceof Number);
-                            if ($nextValue[0] === Type::T_KEYWORD && $nextValue[1] === $last_char) {
+                            if (!($nextValue instanceof Number) && $nextValue[0] === Type::T_KEYWORD && $nextValue[1] === $last_char) {
                                 // bad try, forget it
-                                $this->seek($currentCount);
+                                $this->count = $currentCount;
                                 continue;
                             }
-                            if ($nextValue[0] !== Type::T_STRING) {
+                            if ($nextValue instanceof Number || $nextValue[0] !== Type::T_STRING) {
                                 // bad try, forget it
-                                $this->seek($currentCount);
+                                $this->count = $currentCount;
                                 continue;
                             }
 
@@ -2343,7 +2385,7 @@ class Parser
                             $items[] = $nextValue;
                         } else {
                             // bad try, forget it
-                            $this->seek($currentCount);
+                            $this->count = $currentCount;
                             continue;
                         }
                     }
@@ -2352,7 +2394,7 @@ class Parser
         }
 
         if (! $items) {
-            $this->seek($s);
+            $this->count = $s;
 
             return false;
         }
@@ -2387,9 +2429,11 @@ class Parser
         $s = $this->count;
         $discard = $this->discardComments;
         $this->discardComments = true;
-        $allowedTypes = ($listOnly ? [Type::T_LIST] : [Type::T_LIST, Type::T_MAP]);
 
-        if ($this->matchChar('(')) {
+        $char = isset($this->buffer[$this->count]) ? $this->buffer[$this->count] : '';
+
+        if ($char === '(' && $this->matchChar('(')) {
+            $allowedTypes = $listOnly ? [Type::T_LIST] : [Type::T_LIST, Type::T_MAP];
             if ($this->enclosedExpression($lhs, $s, ')', $allowedTypes)) {
                 if ($lookForExp) {
                     $out = $this->expHelper($lhs, 0);
@@ -2402,10 +2446,8 @@ class Parser
                 return true;
             }
 
-            $this->seek($s);
-        }
-
-        if (\in_array(Type::T_LIST, $allowedTypes) && $this->matchChar('[')) {
+            $this->count = $s;
+        } elseif ($char === '[' && $this->matchChar('[')) {
             if ($this->enclosedExpression($lhs, $s, ']', [Type::T_LIST])) {
                 if ($lookForExp) {
                     $out = $this->expHelper($lhs, 0);
@@ -2418,7 +2460,7 @@ class Parser
                 return true;
             }
 
-            $this->seek($s);
+            $this->count = $s;
         }
 
         if (! $listOnly && $this->value($lhs)) {
@@ -2511,21 +2553,84 @@ class Parser
      */
     protected function expHelper($lhs, $minP)
     {
-        $operators = static::$operatorPattern;
-
         $ss = $this->count;
         $whiteBefore = isset($this->buffer[$this->count - 1]) &&
             ctype_space($this->buffer[$this->count - 1]);
 
-        while ($this->match($operators, $m, false) && static::$precedence[strtolower($m[1])] >= $minP) {
+        for (;;) {
+            if (! isset($this->buffer[$this->count])) {
+                break;
+            }
+
+            $c = $this->buffer[$this->count];
+            $op = null;
+            $opLen = 0;
+
+            switch ($c) {
+                case '+':
+                case '-':
+                case '*':
+                case '/':
+                case '%':
+                    $op = $c;
+                    $opLen = 1;
+                    break;
+
+                case '=':
+                case '!':
+                    if (isset($this->buffer[$this->count + 1]) && $this->buffer[$this->count + 1] === '=') {
+                        $op = $c . '=';
+                        $opLen = 2;
+                    }
+                    break;
+
+                case '>':
+                case '<':
+                    if (isset($this->buffer[$this->count + 1]) && $this->buffer[$this->count + 1] === '=') {
+                        $op = $c . '=';
+                        $opLen = 2;
+                    } else {
+                        $op = $c;
+                        $opLen = 1;
+                    }
+                    break;
+
+                case 'a':
+                case 'A':
+                    if (substr_compare($this->buffer, 'and', $this->count, 3, true) === 0) {
+                        $op = substr($this->buffer, $this->count, 3);
+                        $opLen = 3;
+                    }
+                    break;
+
+                case 'o':
+                case 'O':
+                    if (substr_compare($this->buffer, 'or', $this->count, 2, true) === 0) {
+                        $op = substr($this->buffer, $this->count, 2);
+                        $opLen = 2;
+                    }
+                    break;
+            }
+
+            if ($op === null) {
+                break;
+            }
+
+            $opKey = ($opLen <= 2 && $c !== 'o' && $c !== 'O') ? $op : strtolower($op);
+            $prec = static::$precedence[$opKey];
+
+            if ($prec < $minP) {
+                break;
+            }
+
+            $this->count += $opLen;
+
             $whiteAfter = isset($this->buffer[$this->count]) &&
                 ctype_space($this->buffer[$this->count]);
             $varAfter = isset($this->buffer[$this->count]) &&
                 $this->buffer[$this->count] === '$';
 
             $this->whitespace();
-
-            $op = $m[1];
 
             // don't turn negative numbers into expressions
             if ($op === '-' && $whiteBefore && ! $whiteAfter && ! $varAfter) {
@@ -2536,12 +2641,12 @@ class Parser
                 break;
             }
 
-            if ($op === '-' && ! $whiteAfter && $rhs[0] === Type::T_KEYWORD) {
+            if ($op === '-' && ! $whiteAfter && !($rhs instanceof Number) && $rhs[0] === Type::T_KEYWORD) {
                 break;
             }
 
             // consume higher-precedence operators on the right-hand side
-            $rhs = $this->expHelper($rhs, static::$precedence[strtolower($op)] + 1);
+            $rhs = $this->expHelper($rhs, $prec + 1);
 
             $lhs = [Type::T_EXPRESSION, $op, $lhs, $rhs, $this->inParens, $whiteBefore, $whiteAfter];
 
@@ -2550,7 +2655,7 @@ class Parser
                 ctype_space($this->buffer[$this->count - 1]);
         }
 
-        $this->seek($ss);
+        $this->count = $ss;
 
         return $lhs;
     }
@@ -2572,43 +2677,45 @@ class Parser
         $s = $this->count;
         $char = $this->buffer[$this->count];
 
-        if (
-            $this->literal('url(', 4) &&
-            $this->match('data:([a-z]+)\/([a-z0-9.+-]+);base64,', $m, false)
-        ) {
-            $len = strspn(
-                $this->buffer,
-                'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwyxz0123456789+/=',
-                $this->count
-            );
+        if ($char === 'u' || $char === 'U') {
+            if (
+                $this->literal('url(', 4) &&
+                $this->match('data:([a-z]+)\/([a-z0-9.+-]+);base64,', $m, false)
+            ) {
+                $len = strspn(
+                    $this->buffer,
+                    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwyxz0123456789+/=',
+                    $this->count
+                );
 
-            $this->count += $len;
+                $this->count += $len;
 
-            if ($this->matchChar(')')) {
-                $content = substr($this->buffer, $s, $this->count - $s);
-                $out = [Type::T_KEYWORD, $content];
+                if ($this->matchChar(')')) {
+                    $content = substr($this->buffer, $s, $this->count - $s);
+                    $out = [Type::T_KEYWORD, $content];
 
-                return true;
+                    return true;
+                }
             }
-        }
 
-        $this->seek($s);
+            $this->count = $s;
 
-        if (
-            $this->literal('url(', 4, false) &&
-            $this->match('\s*(\/\/[^\s\)]+)\s*', $m)
-        ) {
-            $content = 'url(' . $m[1];
+            if (
+                $this->literal('url(', 4, false) &&
+                $this->match('\s*(\/\/[^\s\)]+)\s*', $m)
+            ) {
+                $content = 'url(' . $m[1];
 
-            if ($this->matchChar(')')) {
-                $content .= ')';
-                $out = [Type::T_KEYWORD, $content];
+                if ($this->matchChar(')')) {
+                    $content .= ')';
+                    $out = [Type::T_KEYWORD, $content];
 
-                return true;
+                    return true;
+                }
             }
-        }
 
-        $this->seek($s);
+            $this->count = $s;
+        }
 
         // not
         if ($char === 'n' && $this->literal('not', 3, false)) {
@@ -2709,7 +2816,7 @@ class Parser
             $this->count--;
         }
 
-        if ($this->matchChar('&', true)) {
+        if ($char === '&' && $this->matchChar('&', true)) {
             $out = [Type::T_SELF];
 
             return true;
@@ -2727,12 +2834,13 @@ class Parser
             return true;
         }
 
-        if ($this->unit($out)) {
+        if ((($char >= '0' && $char <= '9') || $char === '.') && $this->unit($out)) {
             return true;
         }
 
         // unicode range with wildcards
         if (
+            ($char === 'U' || $char === 'u') &&
             $this->literal('U+', 2) &&
             $this->match('\?+|([0-9A-F]+(\?+|(-[0-9A-F]+))?)', $m, false)
         ) {
@@ -3110,6 +3218,15 @@ class Parser
      */
     protected function unit(&$unit)
     {
+        if (! isset($this->buffer[$this->count])) {
+            return false;
+        }
+
+        $c = $this->buffer[$this->count];
+        if (($c < '0' || $c > '9') && $c !== '.') {
+            return false;
+        }
+
         $s = $this->count;
 
         if ($this->match('([0-9]*(\.)?[0-9]+)([%a-zA-Z]+)?', $m, false)) {
@@ -3512,9 +3629,10 @@ class Parser
     {
         $s = $this->count;
 
-        if (! $this->literal('--', 2, false)) {
+        if (! isset($this->buffer[$this->count + 1]) || $this->buffer[$this->count] !== '-' || $this->buffer[$this->count + 1] !== '-') {
             return false;
         }
+        $this->count += 2;
 
         $parts = ['--'];
 
@@ -3522,17 +3640,24 @@ class Parser
         $this->eatWhiteDefault = false;
 
         for (;;) {
-            if ($this->interpolation($inter)) {
+            if (! isset($this->buffer[$this->count])) {
+                break;
+            }
+
+            $c = $this->buffer[$this->count];
+
+            if ($c === '#' && $this->interpolation($inter)) {
                 $parts[] = $inter;
                 continue;
             }
 
-            if ($this->matchChar('&', false)) {
+            if ($c === '&') {
+                $this->count++;
                 $parts[] = [Type::T_SELF];
                 continue;
             }
 
-            if ($this->variable($var)) {
+            if ($c === '$' && $this->variable($var)) {
                 $parts[] = $var;
                 continue;
             }
@@ -3548,7 +3673,7 @@ class Parser
         $this->eatWhiteDefault = $oldWhite;
 
         if (\count($parts) == 1) {
-            $this->seek($s);
+            $this->count = $s;
 
             return false;
         }
@@ -3967,6 +4092,44 @@ class Parser
      */
     protected function keyword(&$word, $eatWhitespace = null, $inSelector = false)
     {
+        if (! isset($this->buffer[$this->count])) {
+            return false;
+        }
+
+        // Fast path for plain ASCII keywords [a-zA-Z0-9_-]+ without escapes or non-ASCII bytes.
+        $len = strspn(
+            $this->buffer,
+            'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-',
+            $this->count
+        );
+
+        if ($len > 0) {
+            $nextPos = $this->count + $len;
+            if (
+                ! isset($this->buffer[$nextPos])
+                || (
+                    ($next = $this->buffer[$nextPos]) !== '\\'
+                    && $next !== '"'
+                    && $next !== "'"
+                    && $next < "\x80"
+                )
+            ) {
+                $word = substr($this->buffer, $this->count, $len);
+                $this->count = $nextPos;
+
+                if (\is_null($eatWhitespace) ? $this->eatWhiteDefault : $eatWhitespace) {
+                    $this->whitespace();
+                }
+
+                return true;
+            }
+        } else {
+            $c = $this->buffer[$this->count];
+            if ($c !== '*' && $c !== '!' && $c !== '"' && $c !== "'" && $c !== '\\' && $c < "\x80") {
+                return false;
+            }
+        }
+
         $s = $this->count;
         $match = $this->match(
             $this->utf8
