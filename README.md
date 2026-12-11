@@ -25,6 +25,20 @@ This fork is based on upstream **scssphp 1.13.0**. See the upstream homepage,
 
 `scssphp` is a compiler for SCSS written in PHP.
 
+## Performance
+
+Measured against the upstream **`scssphp/scssphp` 1.13.0** release this fork is
+based on (median of 7 runs after 2 warmups, isolated PHP 8.5.13 CLI process per
+benchmark, OPcache/JIT disabled, Apple M3 Max):
+
+| Stylesheet | `scssphp` 1.13.0 | `shyim/scssphp-compat` | Speedup | Reduction |
+| --- | ---: | ---: | ---: | ---: |
+| Bootstrap 5.3.9 (expanded) | 887 ms | 264 ms | **3.36×** | -70.2% |
+| Bootstrap 5.3.9 (compressed) | 886 ms | 266 ms | **3.33×** | -70.0% |
+| Bootstrap 5.3.9 (inline sourcemap) | 869 ms | 270 ms | **3.22×** | -68.9% |
+| Bootstrap 4.6.1 (expanded) | 235 ms | 108 ms | **2.17×** | -53.9% |
+| Foundation 6.7.5 (expanded) | 4,079 ms | 941 ms | **4.34×** | -76.9% |
+
 ## Running Tests
 
 `scssphp` uses [PHPUnit](https://github.com/sebastianbergmann/phpunit) for testing.
